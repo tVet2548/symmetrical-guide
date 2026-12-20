@@ -3,7 +3,7 @@ name: Extract io.7z and Force Push
 on:
   push:
     paths:
-      - '**/io.7z'
+      - '**/qe.7z'
   workflow_dispatch:
 
 permissions:
