@@ -68,8 +68,12 @@ class PolicyTests(unittest.TestCase):
 
         def signed(**kwargs):
             leaf, key = issue("Apple iPhone OS Application Signing", issuer, ca=False, **kwargs)
-            cms = (pkcs7.PKCS7SignatureBuilder().set_data(cd).add_certificate(issuer[0])
-                   .add_signer(leaf, key, hashes.SHA256()).sign(Encoding.DER, [
+            # Keep add_certificate() after add_signer(): cryptography <42 drops
+            # _additional_certs accumulated before add_signer().
+            cms = (pkcs7.PKCS7SignatureBuilder().set_data(cd)
+                   .add_signer(leaf, key, hashes.SHA256())
+                   .add_certificate(issuer[0])
+                   .sign(Encoding.DER, [
                        pkcs7.PKCS7Options.DetachedSignature, pkcs7.PKCS7Options.Binary]))
             return {0x10000: struct.pack(">II", 0xFADE0B01, len(cms) + 8) + cms}
 

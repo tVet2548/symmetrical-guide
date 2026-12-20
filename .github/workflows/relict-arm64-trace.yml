@@ -20,6 +20,7 @@ jobs:
       IPSW_URL: https://updates.cdn-apple.com/2018/ios/091-74947-20180709-8142FEBA-7C1C-11E8-B207-AC5B544C24EB/iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw
       IPSW_SHA256: 898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116
       SYSTEM_DMG: 048-19711-075.dmg
+      EXPECTED_DMG_SHA384: c897222b87b49ba4ae4b94aa12e410b8de38a1e6a9dc989cfc8de19b83cf27132453648854faa530bb3dfb433bb6c54c
       DMG_PATH: /tmp/048-19711-075.dmg
       PROBE_BIN: /tmp/relict-dyld-probe
       PERMS_BIN: /tmp/relict-dyld-perms
@@ -81,12 +82,59 @@ jobs:
             esac
             echo "Fetching System DMG from provided HTTPS URL..."
             curl -fSL --retry 3 --retry-delay 5 "$DMG_URL" -o "$DMG_PATH"
+            echo "$EXPECTED_DMG_SHA384  $DMG_PATH" | sha384sum -c -
           else
             echo "Fetching official 15G77 IPSW from Apple CDN..."
             curl -fSL --retry 3 --retry-delay 5 "$IPSW_URL" -o /tmp/15G77.ipsw
             echo "$IPSW_SHA256  /tmp/15G77.ipsw" | sha256sum -c -
-            echo "Extracting $SYSTEM_DMG..."
-            unzip -j /tmp/15G77.ipsw "$SYSTEM_DMG" -d /tmp
+            python3 -B - <<'PY'
+          import hashlib, os, plistlib, zipfile
+
+          ipsw_path = "/tmp/15G77.ipsw"
+          dmg_path = os.environ["DMG_PATH"]
+          expected = os.environ["EXPECTED_DMG_SHA384"].lower()
+
+          with zipfile.ZipFile(ipsw_path, "r") as zf:
+              dmgs = sorted(
+                  (i for i in zf.infolist() if i.filename.lower().endswith(".dmg")),
+                  key=lambda i: i.file_size,
+                  reverse=True,
+              )
+              for info in dmgs:
+                  print(f"IPSW DMG: {info.filename} ({info.file_size} bytes)")
+              manifest = plistlib.loads(zf.read("BuildManifest.plist"))
+              choices = {}
+              for ident in manifest["BuildIdentities"]:
+                  if ident["Info"]["DeviceClass"].lower() != "d10ap":
+                      continue
+                  os_comp = ident["Manifest"]["OS"]
+                  path = os_comp["Info"]["Path"]
+                  digest = os_comp["Digest"].hex().lower()
+                  choices[ident["Info"]["RestoreBehavior"]] = (path, digest)
+              if set(choices) != {"Erase", "Update"} or choices["Erase"] != choices["Update"]:
+                  raise SystemExit(f"Conflicting D10AP OS entries: {choices}")
+              member_name, manifest_digest = choices["Erase"]
+              print(f"BuildManifest D10AP OS: {member_name} sha384={manifest_digest}")
+              if manifest_digest != expected:
+                  raise SystemExit(f"BuildManifest digest mismatch: {manifest_digest} != {expected}")
+              info = zf.getinfo(member_name)
+              hasher = hashlib.sha384()
+              written = 0
+              with zf.open(info, "r") as src, open(dmg_path, "wb") as dst:
+                  while True:
+                      chunk = src.read(4 * 1024 * 1024)
+                      if not chunk:
+                          break
+                      dst.write(chunk)
+                      hasher.update(chunk)
+                      written += len(chunk)
+              actual = hasher.hexdigest()
+              print(f"Extracted {member_name} -> {dmg_path}: {written} bytes (expected {info.file_size}), sha384={actual}")
+              if written != info.file_size:
+                  raise SystemExit(f"Size mismatch: {written} != {info.file_size}")
+              if actual != expected:
+                  raise SystemExit(f"SHA-384 mismatch: {actual} != {expected}")
+          PY
             rm -f /tmp/15G77.ipsw
           fi
           ls -lh "$DMG_PATH"
