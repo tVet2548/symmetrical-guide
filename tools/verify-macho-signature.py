@@ -151,7 +151,10 @@ def verify_cms(cd, cms, anchors):
              "-out", str(tmp / "verified"), "-CAfile", str(anchors.resolve()),
              "-no-CApath", "-no-CAstore", "-auth_level", "2", "-purpose", "any"],
             capture_output=True, timeout=30, check=False)
-        require(result.returncode == 0, "CMS signature or explicit trust chain failed verification")
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        require(result.returncode == 0,
+                "CMS signature or explicit trust chain failed verification"
+                + (f": {detail}" if detail else ""))
         require((tmp / "verified").read_bytes() == cd, "CMS authenticated different content")
         return (tmp / "signers").read_bytes(), (tmp / "certs").read_bytes()
 

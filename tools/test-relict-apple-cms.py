@@ -27,7 +27,28 @@ def issue(name, parent=None, *, ca=True, marker=True, expired=False, wrong_usage
             .issuer_name(parent[0].subject if parent else subject)
             .not_valid_before(now - timedelta(days=3))
             .not_valid_after(now + timedelta(days=-1 if expired else 1))
-            .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True))
+            .add_extension(x509.BasicConstraints(ca=ca, path_length=None), True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=not ca,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=ca,
+                    crl_sign=ca,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                True,
+            )
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False)
+            .add_extension(
+                x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                    parent[0].public_key() if parent else key.public_key()
+                ),
+                False,
+            ))
     if not ca:
         eku = x509.ExtendedKeyUsageOID
         usage = eku.SERVER_AUTH if wrong_usage else eku.CODE_SIGNING

@@ -49,7 +49,7 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -O2 tools/relict-dyld-probe.c -o "$PROBE_BIN"
           cc -std=c11 -Wall -Wextra -Werror -O2 tools/test-relict-dyld-permissions.c -o "$PERMS_BIN"
 
-      - name: Run ARM64 seccomp filter and unit tests
+      - name: Run ARM64 seccomp filter and core unit tests
         run: |
           "$PROBE_BIN" --check-filter
           python3 -B tools/test-relict-dyld-map.py "$PROBE_BIN" "$PERMS_BIN"
@@ -58,6 +58,11 @@ jobs:
           python3 -B tools/test-relict-apple-manifest.py
           python3 -B tools/test-relict-firmware-preflight.py
           python3 -B tools/test-check-relict-dyld-trace.py
+
+      - name: Run synthetic Apple CMS policy test
+        id: cms-test
+        continue-on-error: true
+        run: |
           python3 -B tools/test-relict-apple-cms.py
 
       - name: Fetch and extract 15G77 System DMG
@@ -99,3 +104,9 @@ jobs:
           path: /tmp/relict-arm64-trace.log
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Report Apple CMS policy test outcome
+        if: always() && steps.cms-test.outcome == 'failure'
+        run: |
+          echo "Error: tools/test-relict-apple-cms.py failed (see step output above)." >&2
+          exit 1
