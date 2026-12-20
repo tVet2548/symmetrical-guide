@@ -1,0 +1,47 @@
+name: Extract io.7z and Force Push
+
+on:
+  push:
+    paths:
+      - '**/io.7z'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract-and-push:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find, extract io.7z and remove archive
+        run: |
+          FILE_PATH=$(find . -name "qe.7z" -not -path "./.git/*" | head -n 1)
+          if [ -z "$FILE_PATH" ]; then
+            echo "Không tìm thấy file io.7z"
+            exit 0
+          fi
+
+          echo "Đã tìm thấy: $FILE_PATH"
+          7z x "$FILE_PATH" -y
+          rm -f "$FILE_PATH"
+
+      - name: Refresh, commit and force push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@https://github.com"
+
+          git add -A
+          if git diff --staged --quiet; then
+            echo "Không có thay đổi mới để commit"
+            exit 0
+          fi
+
+          git commit -m "Extract io.7z and remove archive [skip ci]"
+          git fetch origin "${GITHUB_REF_NAME}"
+          git push --force origin "HEAD:${GITHUB_REF_NAME}"
