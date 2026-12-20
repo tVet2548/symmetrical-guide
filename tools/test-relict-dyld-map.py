@@ -69,7 +69,48 @@ def check_snapshots(probe, paths):
             if result.returncode != 1 or "immutable snapshot" not in result.stderr:
                 raise AssertionError(result)
         if invoke(fds, "--launchd").returncode != 2:
-            raise AssertionError("sealed interface accepted execution")
+            raise AssertionError("sealed interface accepted invalid mode")
+        if invoke(fds, "--trace-launchd").returncode != 2:
+            raise AssertionError("sealed trace accepted missing metadata fd")
+        if invoke([*fds, mutable], "--trace-launchd").returncode != 1:
+            raise AssertionError("sealed trace accepted mutable metadata fd")
+        unsealed = subprocess.run([probe, "unused", "--trace-launchd", "3", "4", "5", "6"],
+                                  capture_output=True, text=True, timeout=10)
+        if unsealed.returncode != 2:
+            raise AssertionError(f"unsealed trace mode accepted: {unsealed}")
+        # Verify sealed trace rejects non-3-segment caches, then reaches AArch64
+        # execution check with a valid 3-segment v2 cache and sealed metadata.
+        meta = bytearray(4 * (1 + 144))
+        meta[2 * 145] = 1
+        struct.pack_into("<Q", meta, 2 * 145 + 1 + 96, paths[2].stat().st_size)
+        meta_fd = provenance["snapshot_bytes"](stack, "cache-metadata", bytes(meta))
+        bad_cache_trace = subprocess.run([probe, "--sealed", "--trace-launchd",
+                                          *map(str, (*fds, meta_fd))],
+                                         pass_fds=(*fds, meta_fd), capture_output=True,
+                                         text=True, timeout=10)
+        if bad_cache_trace.returncode != 1 or "unexpected cache layout" not in bad_cache_trace.stderr:
+            raise AssertionError(bad_cache_trace)
+        v2_cache = bytearray(3 * PAGE)
+        struct.pack_into("<16s4I", v2_cache, 0, b"dyld_v1   arm64", 248, 3, 0, 0)
+        for i, prot in enumerate((5, 3, 1)):
+            struct.pack_into("<3Q2I", v2_cache, 248 + 32 * i, 0x180000000 + i * PAGE,
+                             PAGE, i * PAGE, prot, prot)
+        struct.pack_into("<QQ", v2_cache, 56, PAGE * 2, 48)
+        struct.pack_into("<6I2Q4H", v2_cache, PAGE * 2, 2, 4096, 40, 4, 48, 0,
+                         0xffff0000000000, 0, 0x4000, 0x4000, 0x4000, 0x4000)
+        v2_fd = provenance["snapshot_bytes"](stack, "dyld_shared_cache_arm64", bytes(v2_cache))
+        v2_meta = bytearray(4 * (1 + 144))
+        v2_meta[2 * 145] = 1
+        struct.pack_into("<Q", v2_meta, 2 * 145 + 1 + 96, len(v2_cache))
+        v2_meta_fd = provenance["snapshot_bytes"](stack, "cache-metadata-v2", bytes(v2_meta))
+        trace_fds = (fds[0], fds[1], v2_fd, v2_meta_fd)
+        trace_result = subprocess.run([probe, "--sealed", "--trace-launchd",
+                                       *map(str, trace_fds)],
+                                      pass_fds=trace_fds, capture_output=True,
+                                      text=True, timeout=10)
+        if ("Launchd LC_MAIN entry=0x100001000 (sealed exec)" not in trace_result.stdout or
+                "Mapped: dyld=1 main=1 cache=3 (sealed-exec)" not in trace_result.stdout):
+            raise AssertionError(trace_result)
         original = paths[1].read_bytes()
         paths[1].write_bytes(b"replaced after verification")
         result = invoke(fds)

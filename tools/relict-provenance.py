@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify Apple CDN provenance and map sealed 15G77 inputs on Linux, without execution."""
+"""Verify Apple CDN provenance and map or trace sealed 15G77 inputs on Linux."""
 import argparse
 from contextlib import ExitStack
 import fcntl
@@ -36,6 +36,10 @@ def snapshot(stack, copy_file, name):
     fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS)
     require(os.fstat(fd).st_size == size, f"snapshot size mismatch: {name}")
     return fd
+
+
+def snapshot_bytes(stack, name, data):
+    return snapshot(stack, lambda _, output: output.write(data), name)
 
 
 def descriptor(fd):
@@ -78,23 +82,34 @@ def check_images(files, *, audit=False, root=None):
         return verified and result["cms"] == "verified"
 
 
-def verify_and_map(dmg, probe, root=None):
+def verify_and_map(dmg, probe, root=None, *, trace=False, selected_targets=None):
     digest = fetch_system_digest()
     print(f"Apple HTTPS 15G77 D10AP System SHA384 {digest.hex()}", flush=True)
     with ExitStack() as stack:
         names = [DYLD, *TARGETS.values(), CACHE, inventory["SYSTEM_VERSION"],
                  BUNDLE + "/Info.plist", BUNDLE + "/_CodeSignature/CodeResources"]
         names.extend(f"System/Library/LaunchDaemons/{label}.plist" for label in inventory["JOBS"])
-        with system_volume(dmg, digest) as (copy_file, _):
+        with system_volume(dmg, digest) as (copy_file, get_metadata):
             files = {name: snapshot(stack, copy_file, name) for name in names}
+            metadata_fd = snapshot_bytes(stack, "cache-metadata", get_metadata()) if trace else None
         if probe is None:
             return check_images(files, audit=True, root=root)
         check_images(files)
-        for option, name in TARGETS.items():
-            fds = (files[DYLD], files[name], files[CACHE])
-            subprocess.run([probe, "--sealed", "--map-" + option, *map(str, fds)],
-                           pass_fds=fds, check=True, timeout=60)
-    print("System provenance and sealed mappings verified. Process authorization: unavailable.")
+        chosen = selected_targets or (("launchd",) if trace else tuple(TARGETS))
+        for option in chosen:
+            name = TARGETS[option]
+            if trace:
+                fds = (files[DYLD], files[name], files[CACHE], metadata_fd)
+                subprocess.run([probe, "--sealed", "--trace-" + option, *map(str, fds)],
+                               pass_fds=fds, check=True, timeout=420)
+            else:
+                fds = (files[DYLD], files[name], files[CACHE])
+                subprocess.run([probe, "--sealed", "--map-" + option, *map(str, fds)],
+                               pass_fds=fds, check=True, timeout=60)
+    if trace:
+        print("System provenance, page hashes and sealed trace run verified.")
+    else:
+        print("System provenance and sealed mappings verified. Process authorization: unavailable.")
 
 
 if __name__ == "__main__":
@@ -104,15 +119,22 @@ if __name__ == "__main__":
     parser.add_argument("--signatures-only", action="store_true",
                         help="audit embedded CMS without mapping; exit 2 if incomplete")
     parser.add_argument("--apple-root", type=Path, help="AppleIncRootCertificate.cer (DER)")
+    parser.add_argument("--trace", action="store_true",
+                        help="run verified sealed snapshots with PROT_EXEC via --sealed --trace-TARGET")
+    parser.add_argument("--target", dest="targets", action="append", choices=tuple(TARGETS),
+                        help="target executable for mapping or --trace (repeatable)")
     args = parser.parse_args()
     if args.signatures_only != (args.probe is None) or (args.apple_root and args.probe):
         parser.error("supply either a probe or --signatures-only [--apple-root DER]")
+    if args.signatures_only and (args.trace or args.targets):
+        parser.error("--signatures-only cannot be combined with --trace or --target")
     try:
         if args.signatures_only:
             complete = verify_and_map(args.dmg, None, args.apple_root)
             print("Application CMS profile:", "verified" if complete else "incomplete",
                   "| Process authorization: unavailable.")
             raise SystemExit(0 if complete else 2)
-        verify_and_map(args.dmg, args.probe.resolve(strict=True))
+        verify_and_map(args.dmg, args.probe.resolve(strict=True),
+                       trace=args.trace, selected_targets=args.targets)
     except (OSError, ValueError, HTTPException, subprocess.SubprocessError) as error:
         parser.exit(1, f"Provenance check failed: {error}\n")

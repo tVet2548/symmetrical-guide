@@ -30,7 +30,7 @@ struct image {
     size_t count;
     uint64_t low, high, entry;
     uintptr_t base, header;
-    bool relative_entry;
+    bool relative_entry, exec_mapped;
     uint64_t linkedit_va, linkedit_bytes;
 };
 static long page;
@@ -143,7 +143,8 @@ static inline bool linkedit_advice(const struct image *im, uint64_t addr, uint64
            addr >= im->linkedit_va && fits(addr - im->linkedit_va, len, im->linkedit_bytes);
 }
 
-static struct image map_macho(const char *path, enum image_role role, bool inspect_only) {
+static struct image map_macho(const char *path, enum image_role role,
+                              bool inspect_only, bool allow_exec) {
     bool dylinker = role == DYLINKER;
     bool relative_entry = false;
     struct file file = open_image(path);
@@ -225,10 +226,15 @@ static struct image map_macho(const char *path, enum image_role role, bool inspe
         uint8_t *p = (uint8_t *)(im.base + (s.va - im.low));
         if (mprotect(p, s.size, PROT_READ | PROT_WRITE) < 0) sysfail("stage segment");
         memcpy(p, file.data + s.off, s.bytes);
-        // Declared protections describe the entry point even when observation
-        // does not authorize an executable mapping.
-        int prot = inspect_only || role == SYSTEM_MAIN ? s.prot & ~PROT_EXEC : s.prot;
-        if (prot & PROT_EXEC) __builtin___clear_cache((char *)p, (char *)p + s.bytes);
+        // Map executable text with PROT_EXEC only outside map-only inspection;
+        // SYSTEM_MAIN additionally requires verified sealed execution mode.
+        int prot = (inspect_only || (role == SYSTEM_MAIN && !allow_exec))
+                       ? (s.prot & ~PROT_EXEC)
+                       : s.prot;
+        if (prot & PROT_EXEC) {
+            __builtin___clear_cache((char *)p, (char *)p + s.bytes);
+            im.exec_mapped = true;
+        }
         if (mprotect(p, s.size, prot) < 0) sysfail("protect Mach-O segment");
         if (!s.off && s.bytes >= 32u + (uint64_t)cmds && (s.prot & PROT_READ)) {
             if (im.header) fail("ambiguous Mach-O header mapping");
@@ -290,7 +296,8 @@ static void rebase_cache_data(struct file file, struct segment data) {
     printf("Cache data: v2 pages=%u links=%zu (private, non-executable)\n", count, links);
 }
 
-static struct image map_cache(const char *path, size_t *size, bool private_data) {
+static struct image map_cache(const char *path, size_t *size,
+                              bool private_data, bool allow_exec) {
     struct file file = open_image(path);
     const uint8_t *p = file.data;
     *size = file.size;
@@ -316,17 +323,20 @@ static struct image map_cache(const char *path, size_t *size, bool private_data)
     im.base = (uintptr_t)reserve_at(im.low, im.high - im.low);
     for (size_t i = 0; i < im.count; ++i) {
         struct segment s = im.segments[i];
-        // dyld 551 SharedCacheRuntime.cpp: honor declared data permissions.
-        // Only the zero-slide 15G77 RW mapping gets private writes, never execution.
+        // dyld 551 SharedCacheRuntime.cpp: honor declared permissions.
+        // Only the zero-slide 15G77 RW mapping gets private writes; text gets
+        // PROT_EXEC solely in verified sealed execution mode.
         int prot = s.prot & PROT_READ;
         if (private_data) {
             static const int expected[] = {PROT_READ | PROT_EXEC, PROT_READ | PROT_WRITE, PROT_READ};
             if (im.count != 3 || s.prot != expected[i]) fail("unexpected cache layout");
+            if (i == 0 && allow_exec) prot |= PROT_EXEC;
             if (i == 1) prot |= PROT_WRITE;
         }
         if (mmap((void *)(uintptr_t)s.va, s.size, prot,
                  MAP_PRIVATE | MAP_FIXED, file.fd, s.off) == MAP_FAILED)
-            sysfail("map inactive cache segment");
+            sysfail("map cache segment");
+        if (prot & PROT_EXEC) im.exec_mapped = true;
     }
     if (private_data) rebase_cache_data(file, im.segments[1]);
     close_image(file);
@@ -351,7 +361,7 @@ static const struct system_target targets[] = {
 
 struct trace_options {
     const struct cache_record *records;
-    bool denial, credentials, region, diagnostic;
+    bool denial, credentials, region, diagnostic, allow_exec;
     uintptr_t stack_low, stack_high;
     uint64_t cache_base, cache_end;
     const struct image *cache, *system_main;
@@ -456,7 +466,53 @@ static uint32_t allocate_port(struct port_space *ports) {
     return ports->next++;
 }
 
-static bool decode_stop(pid_t child, const struct image *dyld, const char *label,
+// XNU 4570 osfmk/kern/cs_blobs.h and sys/codesign.h.
+enum {
+    CS_OPS_STATUS = 0,
+    CS_VALID = 0x00000001u,
+    CS_PLATFORM_BINARY = 0x04000000u,
+    CS_SIGNED = 0x20000000u,
+};
+
+static const char *exec_region_name(uintptr_t pc, size_t n,
+                                    const struct image *dyld,
+                                    const struct image *cache,
+                                    const struct image *system_main,
+                                    const struct system_target *target,
+                                    uintptr_t *region_base) {
+    if (dyld && exec_contains(*dyld, pc, n)) {
+        if (region_base) *region_base = dyld->base;
+        return "dyld";
+    }
+    if (cache && exec_contains(*cache, pc, n)) {
+        if (region_base) *region_base = cache->base;
+        return "cache";
+    }
+    if (system_main && exec_contains(*system_main, pc, n)) {
+        if (region_base) *region_base = system_main->base;
+        return target ? target->label : "main";
+    }
+    return NULL;
+}
+
+static void copy_csops_status(pid_t child, const struct trace_options *opts,
+                              uint64_t address, uint32_t flags) {
+    if (address < opts->stack_low || address > opts->stack_high - sizeof(flags))
+        fail("csops output outside guest stack");
+    uint32_t word = flags;
+    struct iovec local = {&word, sizeof(word)};
+    struct iovec remote = {(void *)(uintptr_t)address, sizeof(word)};
+    if (process_vm_writev(child, &local, 1, &remote, 1, 0) != sizeof(word))
+        fail("csops status copyout failed");
+    word = 0;
+    if (process_vm_readv(child, &local, 1, &remote, 1, 0) != sizeof(word) ||
+        word != flags)
+        fail("csops status readback mismatch");
+}
+
+static bool decode_stop(pid_t child, const struct image *dyld,
+                        const struct image *cache, const struct image *system_main,
+                        const struct system_target *target, const char *label,
                         int status, struct user_pt_regs *regs) {
     if (!WIFSTOPPED(status)) {
         fprintf(stderr, "%s trap: child wait status %#x\n", label, status);
@@ -464,23 +520,29 @@ static bool decode_stop(pid_t child, const struct image *dyld, const char *label
     }
     siginfo_t si = stop_info(child);
     struct user_pt_regs r = read_regs(child);
+    uintptr_t region_base = 0;
     if (WSTOPSIG(status) != SIGSYS) {
         fprintf(stderr, "%s trap: stopped with signal %d (code %d) at pc=%#" PRIx64 "\n",
                 label, WSTOPSIG(status), si.si_code, (uint64_t)r.pc);
         if (WSTOPSIG(status) == SIGSEGV || WSTOPSIG(status) == SIGBUS)
             fprintf(stderr, "Fault address: %p\n", si.si_addr);
-        if (exec_contains(*dyld, r.pc, 4))
-            fprintf(stderr, "dyld+%#" PRIx64 " instruction=%08" PRIx32 "\n",
-                    (uint64_t)(r.pc - dyld->base), u32((const uint8_t *)(uintptr_t)r.pc));
+        const char *region = exec_region_name(r.pc, 4, dyld, cache, system_main, target, &region_base);
+        if (region)
+            fprintf(stderr, "%s+%#" PRIx64 " instruction=%08" PRIx32 "\n",
+                    region, (uint64_t)(r.pc - region_base),
+                    u32((const uint8_t *)(uintptr_t)r.pc));
         return false;
     }
-    if (si.si_code != 1 || si.si_arch != AUDIT_ARCH_AARCH64 || r.pc < 4 ||
-        !exec_contains(*dyld, r.pc - 4, 4) ||
-        u32((const uint8_t *)(uintptr_t)(r.pc - 4)) != 0xd4001001u)
-        fail("syscall stop is not a Darwin SVC in dyld");
-    printf("%s trap: x16=%" PRId64 " (%" PRId32 ") x8=%" PRIu64 " dyld+%#" PRIx64,
+    if (si.si_code != 1 || si.si_arch != AUDIT_ARCH_AARCH64 || r.pc < 4)
+        fail("syscall stop is not a Darwin SVC in a mapped executable image");
+    const char *region = exec_region_name(r.pc - 4, 4, dyld, cache, system_main, target, &region_base);
+    if (!region || u32((const uint8_t *)(uintptr_t)(r.pc - 4)) != 0xd4001001u)
+        fail(cache || system_main
+                 ? "syscall stop is not a Darwin SVC in a mapped executable image"
+                 : "syscall stop is not a Darwin SVC in dyld");
+    printf("%s trap: x16=%" PRId64 " (%" PRId32 ") x8=%" PRIu64 " %s+%#" PRIx64,
            label, (int64_t)r.regs[16], (int32_t)r.regs[16], (uint64_t)r.regs[8],
-           (uint64_t)(r.pc - 4 - dyld->base));
+           region, (uint64_t)(r.pc - 4 - region_base));
     printf(" pc=%#" PRIx64, (uint64_t)(r.pc - 4));
     for (unsigned i = 0; i < 8; ++i)
         printf(" x%u=0x%" PRIx64, i, (uint64_t)r.regs[i]);
@@ -491,7 +553,7 @@ static bool decode_stop(pid_t child, const struct image *dyld, const char *label
 
 static struct user_pt_regs capture_trap(pid_t child, const struct image *dyld, const char *label) {
     struct user_pt_regs r;
-    if (!decode_stop(child, dyld, label, wait_child(child), &r))
+    if (!decode_stop(child, dyld, NULL, NULL, NULL, label, wait_child(child), &r))
         fail("child stopped before the expected Darwin syscall");
     return r;
 }
@@ -845,10 +907,13 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
     unsigned lookups = 0, scans = 0, blocks = 0;
     const bool large_job = opts->target && opts->target->large_job;
     const bool phases = large_job && known_phases(dyld);
-    const unsigned budget = opts->system_main ? 786432 : opts->diagnostic ? 196608 : 65536;
+    bool entered_cache = false, entered_main = false;
+    const unsigned budget = opts->allow_exec ? 1572864 : opts->system_main ? 786432 : opts->diagnostic ? 196608 : 65536;
+    const struct image *exec_cache = opts->allow_exec ? opts->cache : NULL;
+    const struct image *exec_main = opts->allow_exec ? opts->system_main : NULL;
     for (unsigned step = 0; ; ++step) {
-        // Record the CPU's selected target without resuming the tracee there.
-        // Neither mapping is executable until firmware trust is established.
+        // Record selection of cache or main-image targets. Stop before the first
+        // instruction unless verified sealed execution mode explicitly allows PROT_EXEC.
         if (opts->diagnostic && !(r.pc & 3)) {
             const char *boundary = NULL;
             const struct image *image = opts->cache;
@@ -859,38 +924,63 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                 boundary = opts->target->label;
             }
             if (boundary) {
-                if (large_job) printf("Completed image scans=%u linear blocks=%u\n", scans, blocks);
-                printf("%s boundary: pc=%#" PRIx64 " offset=%#" PRIx64
-                       " lr=%#" PRIx64 " (stopped before execution)\n",
-                       boundary, (uint64_t)r.pc, (uint64_t)(r.pc - image->base),
-                       (uint64_t)r.regs[30]);
-                return true;
+                if (!opts->allow_exec) {
+                    if (large_job) printf("Completed image scans=%u linear blocks=%u\n", scans, blocks);
+                    printf("%s boundary: pc=%#" PRIx64 " offset=%#" PRIx64
+                           " lr=%#" PRIx64 " (stopped before execution)\n",
+                           boundary, (uint64_t)r.pc, (uint64_t)(r.pc - image->base),
+                           (uint64_t)r.regs[30]);
+                    return true;
+                }
+                if (image == opts->cache && !entered_cache) {
+                    entered_cache = true;
+                    if (large_job) printf("Completed image scans=%u linear blocks=%u\n", scans, blocks);
+                    printf("Entered shared cache: pc=%#" PRIx64 " offset=%#" PRIx64
+                           " lr=%#" PRIx64 "\n",
+                           (uint64_t)r.pc, (uint64_t)(r.pc - image->base),
+                           (uint64_t)r.regs[30]);
+                } else if (image == opts->system_main && !entered_main) {
+                    entered_main = true;
+                    printf("Entered %s: pc=%#" PRIx64 " offset=%#" PRIx64
+                           " lr=%#" PRIx64 "\n",
+                           boundary, (uint64_t)r.pc, (uint64_t)(r.pc - image->base),
+                           (uint64_t)r.regs[30]);
+                }
             }
         }
         if (step == budget) break;
-        if (!exec_contains(*dyld, r.pc, 4)) {
+        uintptr_t pc_base = 0;
+        const char *pc_region = exec_region_name(r.pc, 4, dyld, exec_cache, exec_main,
+                                                 opts->target, &pc_base);
+        if (!pc_region) {
             fprintf(stderr, "Unexpected guest PC=%#" PRIx64 " lr=%#" PRIx64 "\n",
                     (uint64_t)r.pc, (uint64_t)r.regs[30]);
-            fail("execution left dyld text before the observation boundary");
+            fail(opts->allow_exec
+                     ? "execution left mapped executable text"
+                     : "execution left dyld text before the observation boundary");
         }
+        bool in_dyld = pc_base == dyld->base && !strcmp(pc_region, "dyld");
         if (opts->diagnostic && step && step % 32768 == 0)
-            printf("Trace step=%u dyld+%#" PRIx64 " x0=%#" PRIx64 " x1=%#" PRIx64 "\n",
-                   step, (uint64_t)(r.pc - dyld->base), (uint64_t)r.regs[0], (uint64_t)r.regs[1]);
-        if (phases && !pending_step && trace_binding(child, dyld, &r)) continue;
-        if (large_job && !pending_step && scan_image_states(child, dyld, &r)) {
-            ++scans;
-            continue;
-        }
-        bool lookup = fast_lookup && r.pc == dyld->base + 0x129d0;
-        if (opts->diagnostic && run_bounded_sequence(child, *dyld, &r, lookup)) {
-            if (lookup && (++lookups == 1 || lookups % 128 == 0))
-                printf("Symbol lookups: %u stop=dyld+%#" PRIx64 " step=%u\n",
-                       lookups, (uint64_t)(r.pc - dyld->base), step);
-            continue;
-        }
-        if (large_job && !pending_step && run_linear(child, dyld, &r)) {
-            ++blocks;
-            continue;
+            printf("Trace step=%u %s+%#" PRIx64 " x0=%#" PRIx64 " x1=%#" PRIx64 "\n",
+                   step, pc_region, (uint64_t)(r.pc - pc_base),
+                   (uint64_t)r.regs[0], (uint64_t)r.regs[1]);
+        if (in_dyld) {
+            if (phases && !pending_step && trace_binding(child, dyld, &r)) continue;
+            if (large_job && !pending_step && scan_image_states(child, dyld, &r)) {
+                ++scans;
+                continue;
+            }
+            bool lookup = fast_lookup && r.pc == dyld->base + 0x129d0;
+            if (opts->diagnostic && run_bounded_sequence(child, *dyld, &r, lookup)) {
+                if (lookup && (++lookups == 1 || lookups % 128 == 0))
+                    printf("Symbol lookups: %u stop=dyld+%#" PRIx64 " step=%u\n",
+                           lookups, (uint64_t)(r.pc - dyld->base), step);
+                continue;
+            }
+            if (large_job && !pending_step && run_linear(child, dyld, &r)) {
+                ++blocks;
+                continue;
+            }
         }
         if (emulate_thread_pointer_read(&r, u32((const uint8_t *)(uintptr_t)r.pc), thread)) {
             write_regs(child, &r);
@@ -919,15 +1009,40 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
         if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP ||
             stop_info(child).si_code != TRAP_TRACE) {
             printf("Emulated TPIDRRO_EL0 reads after set cthread: %u\n", reads);
-            if (decode_stop(child, dyld, writes ? "After stderr" : thread.port ? "After thread self" : queried_region ? "After region path" : pid_queries ? "After getpid" : clocks ? "After time" : labels[event + stats], status, &r)) {
+            const char *trap_label =
+                entered_main ? opts->target->label :
+                entered_cache ? "Cache" :
+                writes ? "After stderr" :
+                thread.port ? "After thread self" :
+                queried_region ? "After region path" :
+                pid_queries ? "After getpid" :
+                clocks ? "After time" :
+                labels[event + stats < 9 ? event + stats : 8];
+            if (decode_stop(child, dyld, exec_cache, exec_main, opts->target, trap_label, status, &r)) {
                 if (r.regs[16] == 169)
                     printf("csops operands: pid=%" PRId32 " op=%" PRIu32 " output=%#" PRIx64
                            " size=%" PRIu64 "\n", (int32_t)r.regs[0], (uint32_t)r.regs[1],
                            (uint64_t)r.regs[2], (uint64_t)r.regs[3]);
                 const uint64_t carry = UINT64_C(1) << 29;
                 if (opts->denial && event == STATUS) {
-                    if (r.regs[16] != 169 || r.regs[0] || r.regs[1] || r.regs[3] != 4)
+                    if (r.regs[16] != 169 || r.regs[0] || r.regs[1] != CS_OPS_STATUS || r.regs[3] != 4)
                         fail("unexpected status request; no reply written");
+                    if (opts->allow_exec) {
+                        uint32_t status_flags = CS_VALID | CS_SIGNED | CS_PLATFORM_BINARY;
+                        copy_csops_status(child, opts, r.regs[2], status_flags);
+                        r.regs[0] = 0;
+                        r.regs[1] = 0;
+                        r.pstate &= ~carry;
+                        write_regs(child, &r);
+                        r = read_regs(child);
+                        if (r.regs[0] || r.regs[1] || (r.pstate & carry))
+                            fail("csops status writeback mismatch");
+                        printf("csops CS_OPS_STATUS: flags=%#x (CS_VALID|CS_SIGNED|CS_PLATFORM_BINARY) "
+                               "x0=0 x1=0 carry=0\n", status_flags);
+                        event = CREDENTIALS;
+                        pending_step = true;
+                        continue;
+                    }
                     // No authenticated process state. Deny the request without
                     // touching the output pointer or returning any signing flags.
                     r.regs[0] = 1;  // Darwin EPERM
@@ -1131,9 +1246,17 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                 }
                 describe_next_message(child, r, reply_port);
                 int32_t trap_num = (int32_t)r.regs[16];
-                printf("Next unhandled %s: x16=%" PRId64 " (%" PRId32 ") at pc=%#" PRIx64 "\n",
-                       trap_num < 0 ? "Mach trap" : "Darwin BSD syscall",
-                       (int64_t)r.regs[16], trap_num, (uint64_t)(r.pc - 4));
+                const char *trap_kind =
+                    r.regs[16] == UINT64_C(0x80000000) ? "Darwin platform syscall" :
+                    trap_num < 0 ? "Mach trap" : "Darwin BSD syscall";
+                uintptr_t trap_base = 0;
+                const char *trap_region = exec_region_name(r.pc - 4, 4, dyld, exec_cache,
+                                                           exec_main, opts->target, &trap_base);
+                printf("Next unhandled %s: x16=%" PRId64 " (%" PRId32 ") at pc=%#" PRIx64
+                       " (%s+%#" PRIx64 ")\n",
+                       trap_kind, (int64_t)r.regs[16], trap_num, (uint64_t)(r.pc - 4),
+                       trap_region ? trap_region : "unknown",
+                       (uint64_t)(trap_region ? (r.pc - 4 - trap_base) : 0));
             }
             puts("Stopped at the next guest event without a reply");
             return true;
@@ -1254,7 +1377,8 @@ static int probe(struct image dyld, uintptr_t sp, bool trace_reply_port, bool tr
 #endif
 
 // Inherit the verifier's immutable snapshots, never re-open the source
-// tree. Seals establish immutability only; this interface is map-only.
+// tree. Map-only keeps all segments non-executable; --trace-TARGET requires
+// sealed descriptors for every image and cache metadata blob.
 static char *sealed_path(const char *arg) {
     char *end, *path;
     errno = 0;
@@ -1277,10 +1401,11 @@ int main(int argc, char **argv) {
     }
 #endif
     bool sealed = argc > 1 && !strcmp(argv[1], "--sealed");
-    if (sealed && argc != 6) return 2;
-    bool diagnostic = argc == 5 && !strcmp(argv[3], "--console");
+    bool sealed_trace = sealed && argc == 7 && !strncmp(argv[2], "--trace-", 8);
+    if (sealed && !sealed_trace && argc != 6) return 2;
+    bool diagnostic = sealed_trace || (argc == 5 && !strcmp(argv[3], "--console"));
     const struct system_target *target = NULL;
-    const char *prefix = diagnostic ? "--" : "--map-";
+    const char *prefix = sealed_trace ? "--trace-" : diagnostic ? "--" : "--map-";
     if ((argc == 3 || diagnostic || sealed) && !strncmp(argv[2], prefix, strlen(prefix))) {
         const char *name = argv[2] + strlen(prefix);
         for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
@@ -1303,19 +1428,22 @@ int main(int argc, char **argv) {
     bool fixture_mode = map_only || trace_reply_port || trace_thread_id || trace_thread_pointer;
     if (!system_path && (!fixture_mode || !strncmp(argv[2], "--", 2))) {
         fprintf(stderr, "usage: %s --sealed --map-TARGET DYLD_FD MAIN_FD CACHE_FD\n", argv[0]);
+        fprintf(stderr, "usage: %s --sealed --trace-TARGET DYLD_FD MAIN_FD CACHE_FD METADATA_FD\n", argv[0]);
         fprintf(stderr, "usage: %s PREPARED_ROOT --map-launchd | --map-springboard | --map-backboardd | "
                         "(--launchd|--backboardd|--springboard) --console METADATA | IOS_MAIN_MACHO "
                         "[--map-only|--reply-port|--thread-id|--thread-pointer|--test-csops-denial|--credentials|--region|--cache-stat METADATA|--cache-data METADATA|--console METADATA]\n", argv[0]);
         return 2;
     }
+    bool allow_exec = sealed_trace && target != NULL;
     page = sysconf(_SC_PAGESIZE);
     if (page < 4096 || page > DARWIN_PAGE || (page & (page - 1)))
         fail("unsupported host page size");
-    char *dyld_path, *cache_path, *main_path = NULL;
+    char *dyld_path, *cache_path, *main_path = NULL, *metadata_path = NULL;
     if (sealed) {
         dyld_path = sealed_path(argv[3]);
         main_path = sealed_path(argv[4]);
         cache_path = sealed_path(argv[5]);
+        if (sealed_trace) metadata_path = sealed_path(argv[6]);
     } else {
         if (asprintf(&dyld_path, "%s/usr/lib/dyld", argv[1]) < 0 ||
             asprintf(&cache_path, "%s/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64", argv[1]) < 0)
@@ -1324,27 +1452,31 @@ int main(int argc, char **argv) {
             sysfail("construct system executable path");
     }
     bool inspect_only = map_only || (target && !diagnostic);
-    struct image dyld = map_macho(dyld_path, DYLINKER, inspect_only);
+    struct image dyld = map_macho(dyld_path, DYLINKER, inspect_only, allow_exec);
     struct image main = map_macho(system_path ? main_path : argv[2],
                                   system_path ? SYSTEM_MAIN : credentials ? FRESH_FIXTURE : FIXTURE,
-                                  inspect_only);
+                                  inspect_only, allow_exec);
     if (target)
-        printf("%s %s entry=%#" PRIx64 " (map only)\n", target->label,
-               main.relative_entry ? "LC_MAIN" : "LC_UNIXTHREAD", main.entry);
+        printf("%s %s entry=%#" PRIx64 " (%s)\n", target->label,
+               main.relative_entry ? "LC_MAIN" : "LC_UNIXTHREAD", main.entry,
+               allow_exec ? "sealed exec" : "map only");
     free(main_path);
     size_t cache_size;
-    struct image cache = map_cache(cache_path, &cache_size, private_data);
+    struct image cache = map_cache(cache_path, &cache_size, private_data, allow_exec);
     map_darwin_commpage();
     free(dyld_path);
     free(cache_path);
     struct trace_options opts = {
-        .diagnostic = diagnostic, .denial = test_denial, .credentials = credentials,
-        .region = region, .cache_base = cache.base, .cache_end = cache.high, .cache = &cache,
+        .diagnostic = diagnostic, .allow_exec = allow_exec, .denial = test_denial,
+        .credentials = credentials, .region = region,
+        .cache_base = cache.base, .cache_end = cache.high, .cache = &cache,
         .system_main = target && diagnostic ? &main : NULL, .target = target
     };
     struct cache_record records[CACHE_FILES];
     if (trace_stat) {
-        struct file metadata = open_image(argv[4]);
+        struct file metadata = open_image(sealed_trace ? metadata_path : argv[4]);
+        free(metadata_path);
+        metadata_path = NULL;
         if (metadata.size != sizeof(records)) fail("invalid cache metadata size");
         memcpy(records, metadata.data, sizeof(records));
         close_image(metadata);
@@ -1355,12 +1487,14 @@ int main(int argc, char **argv) {
             fail("cache metadata does not match mapped file size");
         opts.records = records;
     }
+    free(metadata_path);
     if (region && (cache.segments[0].va != cache.base || cache.segments[0].off ||
                    !(cache.segments[0].prot & PROT_READ)))
         fail("cache header is not the first readable mapping");
     uintptr_t sp = build_stack(main.header, system_path ? system_path : "/relict/entry-probe", &opts);
-    printf("Mapped: dyld=%zu main=%zu cache=%zu (inactive) entry=%#" PRIx64 " stack=%#" PRIxPTR "\n",
-           dyld.count, main.count, cache.count, dyld.entry, sp);
+    printf("Mapped: dyld=%zu main=%zu cache=%zu (%s) entry=%#" PRIx64 " stack=%#" PRIxPTR "\n",
+           dyld.count, main.count, cache.count,
+           allow_exec ? "sealed-exec" : "inactive", dyld.entry, sp);
     if (system_path && !diagnostic) {
         const uint64_t *words = (const uint64_t *)sp;
         printf("Map only: argv[0]=%s apple[0]=%s\n",
