@@ -1,0 +1,169 @@
+name: Cloud Prepare IPSW Sandbox Pack (D10AP 15G77)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: "Apple CDN URL for iOS 11.4.1 (15G77) iPhone9,1 IPSW"
+        required: false
+        default: "https://updates.cdn-apple.com/2018/ios/091-74947-20180709-8142FEBA-7C1C-11E8-B207-AC5B544C24EB/iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw"
+      expected_sha256:
+        description: "Expected SHA-256 checksum of the downloaded IPSW"
+        required: false
+        default: "898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116"
+      release_tag:
+        description: "Draft Release tag name"
+        required: false
+        default: "ipsw-sandbox-pack"
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-ipsw-release-pack:
+    name: Download, Decrypt, Patch & Split IPSW Pack (.7z.part <1.9GB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Reclaim runner disk space for multi-GB IPSW & RootFS image
+        run: |
+          df -h .
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL || true
+          df -h .
+
+      - name: Install IPSW unpacking tools (curl, dmg2img, p7zip, zip, lzfse)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl zip unzip dmg2img p7zip-full cmake build-essential python3
+          git clone --depth 1 https://github.com/lzfse/lzfse.git /tmp/lzfse-src
+          cmake -S /tmp/lzfse-src -B /tmp/lzfse-build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_C_STANDARD=99 \
+            -DBUILD_SHARED_LIBS=OFF
+          cmake --build /tmp/lzfse-build -j"$(nproc)"
+          sudo cmake --install /tmp/lzfse-build
+          sudo ldconfig
+          rm -rf /tmp/lzfse-src /tmp/lzfse-build
+          command -v lzfse
+          echo "lzfse_ok" | lzfse -encode | lzfse -decode
+          dmg2img -h || true
+
+      - name: Run tools/prepare_ipsw.py self-test
+        run: |
+          python3 -m py_compile tools/prepare_ipsw.py
+          python3 tools/prepare_ipsw.py --self-test
+
+      - name: Download Apple 15G77 IPSW & verify SHA-256 checksum
+        env:
+          IPSW_URL: ${{ inputs.ipsw_url || 'https://updates.cdn-apple.com/2018/ios/091-74947-20180709-8142FEBA-7C1C-11E8-B207-AC5B544C24EB/iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw' }}
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 || '898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116' }}
+        run: |
+          IPSW_FILE="iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw"
+          echo "Downloading $IPSW_URL ..."
+          curl -fL --retry 5 --retry-delay 5 --connect-timeout 30 -o "$IPSW_FILE" "$IPSW_URL"
+          ls -lh "$IPSW_FILE"
+          echo "${EXPECTED_SHA256}  ${IPSW_FILE}" | sha256sum -c -
+
+      - name: Extract, decode kernelcache.raw & devicetree.d10ap.raw, patch AMFI, seed Setup bypass & unpack ios11_rootfs.img
+        env:
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 || '898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116' }}
+        run: |
+          IPSW_FILE="iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw"
+          python3 tools/prepare_ipsw.py \
+            --ipsw "$IPSW_FILE" \
+            --sha256 "$EXPECTED_SHA256" \
+            --out ./ios11_sandbox
+
+          # Reclaim 2.7GB immediately before packaging zip chunks
+          rm -f "$IPSW_FILE"
+
+          test -f ios11_sandbox/firmware/kernelcache.raw
+          test -f ios11_sandbox/firmware/kernel_prealigned.bin
+          test -f ios11_sandbox/firmware/devicetree.raw
+          test -f ios11_sandbox/firmware/devicetree.d10ap.raw
+          test -f ios11_sandbox/ios11_rootfs.img
+          test -f ios11_sandbox/sandbox_manifest.json
+          ls -lh ios11_sandbox/ ios11_sandbox/firmware/
+
+      - name: Package & split Sandbox Pack into <1.9GB .7z.part volumes
+        run: |
+          mkdir -p release_pack
+
+          # Compress full ios11_sandbox directory into multi-volume 7z (<1.9GB per volume)
+          # Use pure LZMA2 (-m0=lzma2 -mf=off) for fast streaming extraction and max compatibility
+          (cd ios11_sandbox && 7z a -t7z -m0=lzma2 -mx=3 -mmt=on -mf=off -v1850m \
+            "${GITHUB_WORKSPACE}/release_pack/ios11_sandbox_pack.7z" \
+            firmware rootfs ios11_rootfs.img logs shader_cache snapshots sandbox_manifest.json)
+
+          # Free workspace copy of raw sandbox immediately before verification & release upload
+          rm -rf ios11_sandbox
+
+          # Normalize 7z volume names: .7z.001/.002 -> .7z.part01/.7z.part02
+          shopt -s nullglob
+          if [ -f release_pack/ios11_sandbox_pack.7z ]; then
+            mv release_pack/ios11_sandbox_pack.7z release_pack/ios11_sandbox_pack.7z.part01
+          fi
+          for vol in release_pack/ios11_sandbox_pack.7z.[0-9]*; do
+            idx="${vol##*.7z.}"
+            num=$((10#$idx))
+            part_name=$(printf "ios11_sandbox_pack.7z.part%02d" "$num")
+            mv "$vol" "release_pack/${part_name}"
+          done
+
+          parts=(release_pack/*.7z.part*)
+          if [ "${#parts[@]}" -eq 0 ]; then
+            echo "ERROR: No .7z.part* volumes generated!"
+            exit 1
+          fi
+
+          # Validate every .7z.part asset is strictly under 1.95GB (GitHub Release cap is 2GB)
+          for pf in "${parts[@]}"; do
+            psize=$(stat -c%s "$pf")
+            echo "Asset check: $pf -> $psize bytes"
+            if [ "$psize" -ge 1950000000 ]; then
+              echo "ERROR: $pf ($psize bytes) exceeds 1.95GB safety threshold!"
+              exit 1
+            fi
+          done
+
+          (cd release_pack && sha256sum *.7z.part* > SHA256SUMS.txt)
+
+          cat <<'EOF' > release_pack/RELEASE_NOTES.md
+          ## iOS 11.4.1 (15G77 · D10AP) Cloud-Prepared Sandbox Pack (.7z.part)
+
+          Gói dữ liệu này đã được tách & giải nén từ gói IPSW gốc Apple (`SHA-256: 898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116`):
+          - `firmware/kernelcache.raw`: Nhân XNU ARM64 Mach-O giải nén từ `IM4P` (`bvx2`/`complzss`), xác thực các `LC_SEGMENT_64` + `LC_UNIXTHREAD` (và vá AMFI nếu khớp mẫu câu lệnh).
+          - `firmware/devicetree.d10ap.raw`: Binary Apple DeviceTree (D10AP / `iPhone9,1`).
+          - `ios11_rootfs.img`: Ảnh đĩa thô (GPT/HFS+/APFS) đã giải nén từ UDIF DMG bằng `dmg2img`/UDIF parser.
+          - `rootfs/`: Cấu hình bỏ qua Setup Wizard (`com.apple.purplebuddy.plist`) và bảng dịch vụ paravirt giảm tải telemetry/RAM cho HTC U11+.
+
+          ### Cách 1 — Nhập trực tiếp trong app iOS 11 VM:
+          1. Tải toàn bộ các tệp `ios11_sandbox_pack.7z.part01`, `ios11_sandbox_pack.7z.part02`, ... về máy HTC U11+ và đối chiếu `SHA256SUMS.txt`.
+          2. Mở app **iOS 11 VM** trên HTC U11+ → nhấn nút **Nhập File (.ipsw / .7z.part / .zip / kernel)** (hoặc **Nhập Thư Mục Đã Giải Nén** nếu bạn đã tự xả nén).
+          3. Chọn **tất cả các tệp `.7z.part*`** cùng lúc; app tự ghép, giải nén và chạy **Xử Lý & Kiểm Tra File iOS** để xác minh Mach-O thật trước khi nhấn **Khởi Động Nhân XNU (D10AP)**.
+
+          ### Cách 2 — Giải nén thủ công bằng 7-Zip / ZArchiver:
+          - Đổi tên `.7z.part01` → `.7z.001`, `.7z.part02` → `.7z.002` rồi giải nén vào `Internal Storage/Android/data/com.iosvm.u11plus/files/ios11_sandbox/`, sau đó bấm **Xử Lý & Kiểm Tra File iOS** trong app.
+          EOF
+
+          ls -lh release_pack/
+
+      - name: Upload Draft Release (ipsw-sandbox-pack)
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ inputs.release_tag || 'ipsw-sandbox-pack' }}
+          name: "iOS 11.4.1 (15G77 D10AP) Sandbox Pack"
+          body_path: release_pack/RELEASE_NOTES.md
+          draft: true
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: |
+            release_pack/*.7z.part*
+            release_pack/SHA256SUMS.txt

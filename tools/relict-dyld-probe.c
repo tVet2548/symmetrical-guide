@@ -1,0 +1,1382 @@
+// Linux/AArch64 milestone harness. The traced child cannot make host syscalls.
+#define _GNU_SOURCE
+#include <elf.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <time.h>
+
+enum { MAX_SEGMENTS = 64, DARWIN_PAGE = 16384, TASK_PORT = 1 };
+struct file { const uint8_t *data; size_t size; int fd; };
+struct segment { uint64_t va, size, off, bytes; int prot; };
+struct image {
+    struct segment segments[MAX_SEGMENTS];
+    size_t count;
+    uint64_t low, high, entry;
+    uintptr_t base, header;
+    bool relative_entry;
+    uint64_t linkedit_va, linkedit_bytes;
+};
+static long page;
+
+static void fail(const char *message) {
+    fprintf(stderr, "FAIL: %s\n", message);
+    exit(1);
+}
+static void sysfail(const char *message) {
+    perror(message);
+    exit(1);
+}
+static uint32_t u32(const uint8_t *p) {
+    uint32_t n;
+    memcpy(&n, p, sizeof(n));
+    return n;
+}
+static uint64_t u64(const uint8_t *p) {
+    uint64_t n;
+    memcpy(&n, p, sizeof(n));
+    return n;
+}
+static bool fits(uint64_t off, uint64_t n, uint64_t size) {
+    return off <= size && n <= size - off;
+}
+static bool valid_protections(uint32_t maximum, uint32_t initial) {
+    // The supported profile uses Darwin's R/W/X bits. Initial permissions
+    // cannot grant more than the image declares as its maximum.
+    return !(maximum & ~7u) && !(initial & ~maximum);
+}
+static struct file open_image(const char *path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) sysfail(path);
+    struct stat st;
+    if (fstat(fd, &st) < 0) sysfail(path);
+    if (!S_ISREG(st.st_mode) || st.st_size < 32 || st.st_size > INT64_C(4)*1024*1024*1024)
+        fail("expected a regular Mach-O/cache file with a supported size");
+    void *p = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (p == MAP_FAILED) sysfail(path);
+    return (struct file){p, (size_t)st.st_size, fd};
+}
+static void close_image(struct file file) {
+    munmap((void *)file.data, file.size);
+    close(file.fd);
+}
+static void add_segment(struct image *im, struct segment s, struct file file) {
+    if (im->count == MAX_SEGMENTS || !s.size || s.va % page || s.off % page ||
+        s.size > UINT64_MAX - (page - 1) || s.bytes > s.size ||
+        !fits(s.off, s.bytes, file.size) || (s.prot & ~7) ||
+        ((s.prot & 6) == 6))
+        fail("invalid segment range, page alignment or permissions");
+    s.size = (s.size + page - 1) & ~(uint64_t)(page - 1);
+    if (!fits(s.va, s.size, UINTPTR_MAX))
+        fail("segment address overflow");
+    for (size_t i = 0; i < im->count; ++i) {
+        struct segment t = im->segments[i];
+        if (s.va < t.va + t.size && t.va < s.va + s.size)
+            fail("overlapping mapped segments");
+    }
+    im->segments[im->count++] = s;
+    if (s.va < im->low) im->low = s.va;
+    if (s.va + s.size > im->high) im->high = s.va + s.size;
+}
+static void *reserve_at(uint64_t va, size_t size) {
+    if (!va) fail("refusing a fixed mapping at address zero");
+    // A hint, not MAP_FIXED: never replace unrelated host mappings.
+    void *p = mmap((void *)(uintptr_t)va, size, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) sysfail("reserve fixed guest window");
+    if ((uintptr_t)p != va) {
+        munmap(p, size);
+        fail("requested guest window unavailable");
+    }
+    return p;
+}
+static void map_darwin_commpage(void) {
+    // XNU 4570 osfmk/arm/cpu_capabilities.h and arm/commpage/commpage.c.
+    // Advertise the Darwin AArch64 16 KiB profile, not Linux's host page size.
+    const uint64_t base = UINT64_C(0xfffffc000);
+    uint8_t *p = reserve_at(base, DARWIN_PAGE);
+    if (mprotect(p, DARWIN_PAGE, PROT_READ | PROT_WRITE) < 0)
+        sysfail("initialize Darwin commpage");
+    const uint16_t version = 3;
+    const uint32_t spin_count = 1;
+    memcpy(p + 0x01e, &version, sizeof(version));
+    p[0x025] = 14;  // ARM64 user page shift
+    memcpy(p + 0x02c, &spin_count, sizeof(spin_count));
+    p[0x037] = 14;  // D10AP kernel page shift
+    // Leave runtime features and clocks unadvertised in this startup probe.
+    if (mprotect(p, DARWIN_PAGE, PROT_READ) < 0)
+        sysfail("protect Darwin commpage");
+    printf("Commpage: %#" PRIx64 " read-only, version %u, ARM64/kernel page shift %u/%u\n",
+           base, (unsigned)p[0x01e], (unsigned)p[0x025], (unsigned)p[0x037]);
+}
+static bool exec_contains(struct image im, uintptr_t pc, size_t n) {
+    for (size_t i = 0; i < im.count; ++i) {
+        struct segment s = im.segments[i];
+        uintptr_t base = im.base + (s.va - im.low);
+        if ((s.prot & PROT_EXEC) && pc >= base && fits(pc - base, n, s.bytes))
+            return true;
+    }
+    return false;
+}
+enum image_role { DYLINKER, FIXTURE, SYSTEM_MAIN, FRESH_FIXTURE };
+
+// The system executable is mapped at zero slide. Only accept complete
+// guest pages within the immutable, file-supplied part of __LINKEDIT.
+static inline bool linkedit_advice(const struct image *im, uint64_t addr, uint64_t len) {
+    return im && addr && len && !(addr % DARWIN_PAGE) && !(len % DARWIN_PAGE) &&
+           addr >= im->linkedit_va && fits(addr - im->linkedit_va, len, im->linkedit_bytes);
+}
+
+static struct image map_macho(const char *path, enum image_role role, bool inspect_only) {
+    bool dylinker = role == DYLINKER;
+    bool relative_entry = false;
+    struct file file = open_image(path);
+    if (role == FRESH_FIXTURE || role == SYSTEM_MAIN) {
+        struct stat st;
+        if (fstat(file.fd, &st)) sysfail("fixture credentials");
+        if (st.st_mode & (S_ISUID | S_ISGID)) fail("set-ID fixture unsupported");
+    }
+    const uint8_t *p = file.data;
+    uint32_t n = u32(p + 16), cmds = u32(p + 20), type = u32(p + 12);
+    if (u32(p) != 0xfeedfacf || u32(p + 4) != 0x0100000c ||
+        (u32(p + 8) & 0xffffff) > 1 || type != (dylinker ? 7u : 2u) ||
+        !fits(32, cmds, file.size) || n > cmds / 8)
+        fail("unsupported thin ARM64 Mach-O header");
+    struct image im = {.low = UINT64_MAX};
+    bool has_dyld_path = false, has_entry = false;
+    uint64_t off = 32;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!fits(off, 8, 32u + (uint64_t)cmds))
+            fail("truncated Mach-O command");
+        const uint8_t *cmd = p + off;
+        uint32_t kind = u32(cmd), length = u32(cmd + 4);
+        if (length < 8 || length % 8 || !fits(off, length, 32u + (uint64_t)cmds))
+            fail("bad Mach-O command length");
+        if (kind == 0x19) {  // LC_SEGMENT_64
+            if (length < 72 || u32(cmd + 64) > (length - 72) / 80)
+                fail("truncated Mach-O segment");
+            if (!valid_protections(u32(cmd + 56), u32(cmd + 60)))
+                fail("invalid Mach-O segment protection limits");
+            struct segment s = {u64(cmd + 24), u64(cmd + 32), u64(cmd + 40),
+                                u64(cmd + 48), (int)u32(cmd + 60)};
+            if (!s.size && s.bytes) fail("file bytes without virtual segment");
+            if (s.size && (s.prot || s.bytes)) add_segment(&im, s, file);
+            if (role == SYSTEM_MAIN && !memcmp(cmd + 8, "__LINKEDIT\0\0\0\0\0", 16)) {
+                if (im.linkedit_bytes || !s.bytes || s.prot != PROT_READ)
+                    fail("invalid read-only __LINKEDIT");
+                im.linkedit_va = s.va;
+                im.linkedit_bytes = s.bytes;
+            }
+        } else if ((dylinker || role == SYSTEM_MAIN) && kind == 5) {  // LC_UNIXTHREAD
+            if (has_entry || length != 288 || u32(cmd + 8) != 6 || u32(cmd + 12) != 68)
+                fail("unsupported ARM64 thread state");
+            has_entry = true;
+            im.entry = u64(cmd + 272);
+        } else if (role == SYSTEM_MAIN && kind == 0x80000028) {  // LC_MAIN
+            if (length != 24 || has_entry) fail("invalid system executable entry command");
+            has_entry = relative_entry = true;
+            im.entry = u64(cmd + 8);
+        } else if (!dylinker && kind == 0xe) {  // LC_LOAD_DYLINKER
+            static const char expected[] = "/usr/lib/dyld";
+            if (length < 12) fail("truncated dylinker path");
+            uint32_t pathoff = u32(cmd + 8);
+            if (has_dyld_path || pathoff < 12 || !fits(pathoff, sizeof(expected), length) ||
+                memcmp(cmd + pathoff, expected, sizeof(expected)))
+                fail("unsupported dylinker path");
+            has_dyld_path = true;
+        }
+        off += length;
+    }
+    if (off != 32u + (uint64_t)cmds || !im.count ||
+        im.high - im.low > UINT64_C(128)*1024*1024 ||
+        (dylinker ? (!has_entry || im.entry % 4 || im.entry < im.low || im.entry >= im.high)
+                  : !has_dyld_path))
+        fail("missing or unsupported Mach-O load layout");
+    size_t span = im.high - im.low;
+    if (dylinker) {
+        void *p = mmap(NULL, span + DARWIN_PAGE, PROT_NONE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) sysfail("reserve dyld");
+        im.base = ((uintptr_t)p + DARWIN_PAGE - 1) & ~(uintptr_t)(DARWIN_PAGE - 1);
+        size_t prefix = im.base - (uintptr_t)p;
+        if (prefix) munmap(p, prefix);
+        munmap((void *)(im.base + span), DARWIN_PAGE - prefix);
+    } else {
+        im.base = (uintptr_t)reserve_at(im.low, span);
+    }
+    for (size_t i = 0; i < im.count; ++i) {
+        struct segment s = im.segments[i];
+        uint8_t *p = (uint8_t *)(im.base + (s.va - im.low));
+        if (mprotect(p, s.size, PROT_READ | PROT_WRITE) < 0) sysfail("stage segment");
+        memcpy(p, file.data + s.off, s.bytes);
+        // Declared protections describe the entry point even when observation
+        // does not authorize an executable mapping.
+        int prot = inspect_only || role == SYSTEM_MAIN ? s.prot & ~PROT_EXEC : s.prot;
+        if (prot & PROT_EXEC) __builtin___clear_cache((char *)p, (char *)p + s.bytes);
+        if (mprotect(p, s.size, prot) < 0) sysfail("protect Mach-O segment");
+        if (!s.off && s.bytes >= 32u + (uint64_t)cmds && (s.prot & PROT_READ)) {
+            if (im.header) fail("ambiguous Mach-O header mapping");
+            im.header = (uintptr_t)p;
+        }
+    }
+    if (!im.header) fail("Mach-O header is not readable in guest");
+    if (dylinker) {
+        im.entry = im.base + (im.entry - im.low);
+        if (!exec_contains(im, im.entry, 4)) fail("dyld entry outside executable segment");
+    } else if (role == SYSTEM_MAIN) {
+        // dyld 551 getThreadPC uses the mapped header; getMain uses an
+        // ARM_THREAD_STATE64 PC. The main image here has zero slide.
+        if (!has_entry) fail("missing system executable entry");
+        if (relative_entry) {
+            if (im.entry > UINTPTR_MAX - im.header) fail("system executable entry overflow");
+            im.entry += im.header;
+        }
+        if (im.entry % 4 || !exec_contains(im, im.entry, 4) ||
+            (im.entry >= im.header && im.entry - im.header < 32ULL + cmds))
+            fail("invalid system executable entry address");
+        im.relative_entry = relative_entry;
+    }
+    close_image(file);
+    return im;
+}
+// dyld 551 SharedCacheRuntime.cpp: even at zero slide, v2 rebasing
+// removes the next-link bits from each pointer in private cache data.
+// Only accept the single-chain, zero-value-add layout measured on 15G77.
+static void rebase_cache_data(struct file file, struct segment data) {
+    if (file.size < 72) fail("missing slide fields");
+    uint64_t off = u64(file.data + 56), length = u64(file.data + 64);
+    if (length < 40 || !fits(off, length, file.size)) fail("invalid slide range");
+    const uint8_t *info = file.data + off;
+    uint32_t starts = u32(info + 8), count = u32(info + 12);
+    const uint64_t mask = UINT64_C(0x00ffff0000000000);
+    if (u32(info) != 2 || u32(info + 4) != 4096 || starts < 40 ||
+        (uint64_t)count * 4096 != data.size || !fits(starts, (uint64_t)count * 2, length) ||
+        u32(info + 20) || u64(info + 24) != mask || u64(info + 32))
+        fail("unsupported cache slide layout");
+    size_t links = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint16_t start;
+        memcpy(&start, info + starts + 2 * i, sizeof(start));
+        if (start == 0x4000) continue;
+        uint8_t *page_data = (uint8_t *)(uintptr_t)data.va + (size_t)i * 4096;
+        for (uint32_t pos = start * 4;;) {
+            if (pos > 4096 - 8) fail("cache chain outside page");
+            uint64_t raw = u64(page_data + pos);
+            uint32_t delta = (uint32_t)((raw & mask) >> 38);
+            uint64_t value = raw & ~mask;
+            memcpy(page_data + pos, &value, sizeof(value));
+            ++links;
+            if (!delta) break;
+            if (delta < 8) fail("overlapping cache chain");
+            pos += delta;
+        }
+    }
+    printf("Cache data: v2 pages=%u links=%zu (private, non-executable)\n", count, links);
+}
+
+static struct image map_cache(const char *path, size_t *size, bool private_data) {
+    struct file file = open_image(path);
+    const uint8_t *p = file.data;
+    *size = file.size;
+    size_t arch = 7;
+    while (arch < 16 && p[arch] == ' ') ++arch;
+    uint32_t off = u32(p + 16), count = u32(p + 20);
+    if (memcmp(p, "dyld_v1", 7) || arch > 10 || memcmp(p + arch, "arm64", 5) ||
+        (p[arch + 5] != 0 && p[arch + 5] != ' ') || off < 32 ||
+        !count || count > MAX_SEGMENTS || !fits(off, (uint64_t)count * 32, file.size))
+        fail("unsupported 15G77 shared-cache mapping table");
+    struct image im = {.low = UINT64_MAX};
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *m = p + off + i * 32;
+        if (!valid_protections(u32(m + 24), u32(m + 28)))
+            fail("invalid shared-cache protection limits");
+        uint64_t sz = u64(m + 8);
+        if (sz % page) fail("unaligned shared-cache range");
+        add_segment(&im, (struct segment){u64(m), sz, u64(m + 16), sz,
+                                        (int)u32(m + 28)}, file);
+    }
+    if (im.high - im.low > UINT64_C(4)*1024*1024*1024)
+        fail("cache window exceeds the milestone limit");
+    im.base = (uintptr_t)reserve_at(im.low, im.high - im.low);
+    for (size_t i = 0; i < im.count; ++i) {
+        struct segment s = im.segments[i];
+        // dyld 551 SharedCacheRuntime.cpp: honor declared data permissions.
+        // Only the zero-slide 15G77 RW mapping gets private writes, never execution.
+        int prot = s.prot & PROT_READ;
+        if (private_data) {
+            static const int expected[] = {PROT_READ | PROT_EXEC, PROT_READ | PROT_WRITE, PROT_READ};
+            if (im.count != 3 || s.prot != expected[i]) fail("unexpected cache layout");
+            if (i == 1) prot |= PROT_WRITE;
+        }
+        if (mmap((void *)(uintptr_t)s.va, s.size, prot,
+                 MAP_PRIVATE | MAP_FIXED, file.fd, s.off) == MAP_FAILED)
+            sysfail("map inactive cache segment");
+    }
+    if (private_data) rebase_cache_data(file, im.segments[1]);
+    close_image(file);
+    return im;
+}
+
+enum { STAT_BYTES = 144, CACHE_FILES = 4 };
+struct cache_record { uint8_t present, stat[STAT_BYTES]; };
+
+// These are isolated diagnostic identities, never real launchd jobs or PID 1.
+struct system_target {
+    const char *option, *path, *label;
+    unsigned fixture_pid;
+    bool large_job;
+};
+
+static const struct system_target targets[] = {
+    {"launchd", "/sbin/launchd", "Launchd", 2, false},
+    {"backboardd", "/usr/libexec/backboardd", "backboardd", 3, true},
+    {"springboard", "/System/Library/CoreServices/SpringBoard.app/SpringBoard", "SpringBoard", 4, true},
+};
+
+struct trace_options {
+    const struct cache_record *records;
+    bool denial, credentials, region, diagnostic;
+    uintptr_t stack_low, stack_high;
+    uint64_t cache_base, cache_end;
+    const struct image *cache, *system_main;
+    const struct system_target *target;
+};
+
+static uintptr_t build_stack(uintptr_t header, const char *path, struct trace_options *opts) {
+    const char prefix[] = "executable_path=";
+    size_t path_bytes = strlen(path) + 1;
+    if (path_bytes > 1024) fail("startup path too long");
+    const size_t stack_size = 1024 * 1024;
+    unsigned char *guard = mmap(NULL, (size_t)page + stack_size, PROT_NONE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (guard == MAP_FAILED) sysfail("reserve guest stack");
+    unsigned char *bottom = guard + page;
+    if (mprotect(bottom, stack_size, PROT_READ | PROT_WRITE) < 0) sysfail("protect guest stack");
+    uint64_t random;
+    if (getrandom(&random, sizeof(random), 0) != sizeof(random)) sysfail("getrandom");
+    char canary[40];
+    snprintf(canary, sizeof(canary), "stack_guard=0x%016" PRIx64, random & ~UINT64_C(0xff));
+    unsigned char *top = bottom + stack_size;
+    opts->stack_low = (uintptr_t)bottom;
+    opts->stack_high = (uintptr_t)top;
+    top -= path_bytes;
+    memcpy(top, path, path_bytes);
+    uintptr_t argv0 = (uintptr_t)top;
+    top -= path_bytes;
+    memcpy(top, path, path_bytes);
+    top -= sizeof(prefix) - 1;
+    memcpy(top, prefix, sizeof(prefix) - 1);
+    uintptr_t apple0 = (uintptr_t)top;
+    top -= strlen(canary) + 1;
+    memcpy(top, canary, strlen(canary) + 1);
+    // xnu enters dyld with the main Mach header, argc, then NULL-terminated
+    // argv, envp and apple vectors. The hardware stack pointer is 16-byte aligned.
+    uint64_t words[] = {header, 1, argv0, 0, 0, apple0, (uintptr_t)top, 0};
+    uintptr_t sp = ((uintptr_t)top - sizeof(words)) & ~(uintptr_t)15;
+    memcpy((void *)sp, words, sizeof(words));
+    return sp;
+}
+
+#ifdef __aarch64__
+#include <asm/ptrace.h>
+#include <linux/audit.h>
+#include <sys/syscall.h>
+
+extern const char relict_dyld_entry_stop[];
+
+static int wait_child(pid_t child) {
+    int status;
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) sysfail("wait for probe");
+    }
+    return status;
+}
+static siginfo_t stop_info(pid_t child) {
+    siginfo_t si;
+    if (ptrace(PTRACE_GETSIGINFO, child, 0, &si) < 0) sysfail("get stop reason");
+    return si;
+}
+static siginfo_t stopped(pid_t child, int expected) {
+    int status = wait_child(child);
+    if (!WIFSTOPPED(status) || WSTOPSIG(status) != expected) {
+        fprintf(stderr, "FAIL: expected stop %d; wait status %#x\n", expected, status);
+        exit(1);
+    }
+    return stop_info(child);
+}
+static struct user_pt_regs read_regs(pid_t child) {
+    struct user_pt_regs r = {0};
+    struct iovec iov = {&r, sizeof(r)};
+    if (ptrace(PTRACE_GETREGSET, child, NT_PRSTATUS, &iov) < 0) sysfail("read guest registers");
+    if (iov.iov_len != sizeof(r)) fail("short register reply");
+    return r;
+}
+static void write_regs(pid_t child, struct user_pt_regs *r) {
+    struct iovec iov = {r, sizeof(*r)};
+    if (ptrace(PTRACE_SETREGSET, child, NT_PRSTATUS, &iov) < 0) sysfail("set guest registers");
+}
+
+static void run_child(void) {
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || ptrace(PTRACE_TRACEME, 0, 0, 0) < 0 ||
+        raise(SIGSTOP)) _exit(125);
+    // After this filter is installed, the process has no permitted syscalls.
+    // The controller replies to modeled traps without granting any host syscall.
+    struct sock_filter insn[] = {BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP)};
+    struct sock_fprog filter = {1, insn};
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) < 0) _exit(126);
+    __asm__ volatile(".global relict_dyld_entry_stop\n"
+                     "relict_dyld_entry_stop:\n"
+                     "brk #0x456");
+    __builtin_unreachable();
+}
+
+// Names are never recycled. The issued names form the
+// contiguous interval [TASK_PORT + 1, next). Never wrap into reserved names.
+struct port_space { uint32_t next; };
+
+static uint32_t allocate_port(struct port_space *ports) {
+    if (ports->next == UINT32_MAX) fail("guest port namespace exhausted");
+    return ports->next++;
+}
+
+static bool decode_stop(pid_t child, const struct image *dyld, const char *label,
+                        int status, struct user_pt_regs *regs) {
+    if (!WIFSTOPPED(status)) {
+        fprintf(stderr, "%s trap: child wait status %#x\n", label, status);
+        fail("child exited before the expected trap");
+    }
+    siginfo_t si = stop_info(child);
+    struct user_pt_regs r = read_regs(child);
+    if (WSTOPSIG(status) != SIGSYS) {
+        fprintf(stderr, "%s trap: stopped with signal %d (code %d) at pc=%#" PRIx64 "\n",
+                label, WSTOPSIG(status), si.si_code, (uint64_t)r.pc);
+        if (WSTOPSIG(status) == SIGSEGV || WSTOPSIG(status) == SIGBUS)
+            fprintf(stderr, "Fault address: %p\n", si.si_addr);
+        if (exec_contains(*dyld, r.pc, 4))
+            fprintf(stderr, "dyld+%#" PRIx64 " instruction=%08" PRIx32 "\n",
+                    (uint64_t)(r.pc - dyld->base), u32((const uint8_t *)(uintptr_t)r.pc));
+        return false;
+    }
+    if (si.si_code != 1 || si.si_arch != AUDIT_ARCH_AARCH64 || r.pc < 4 ||
+        !exec_contains(*dyld, r.pc - 4, 4) ||
+        u32((const uint8_t *)(uintptr_t)(r.pc - 4)) != 0xd4001001u)
+        fail("syscall stop is not a Darwin SVC in dyld");
+    printf("%s trap: x16=%" PRId64 " (%" PRId32 ") x8=%" PRIu64 " dyld+%#" PRIx64,
+           label, (int64_t)r.regs[16], (int32_t)r.regs[16], (uint64_t)r.regs[8],
+           (uint64_t)(r.pc - 4 - dyld->base));
+    printf(" pc=%#" PRIx64, (uint64_t)(r.pc - 4));
+    for (unsigned i = 0; i < 8; ++i)
+        printf(" x%u=0x%" PRIx64, i, (uint64_t)r.regs[i]);
+    putchar('\n');
+    *regs = r;
+    return true;
+}
+
+static struct user_pt_regs capture_trap(pid_t child, const struct image *dyld, const char *label) {
+    struct user_pt_regs r;
+    if (!decode_stop(child, dyld, label, wait_child(child), &r))
+        fail("child stopped before the expected Darwin syscall");
+    return r;
+}
+
+static bool mach_selector(struct user_pt_regs r, int32_t selector) {
+    return r.regs[16] == (uint64_t)(int64_t)selector || r.regs[16] == (uint32_t)selector;
+}
+
+static void reply_and_step(pid_t child, struct image dyld, struct user_pt_regs r,
+                           uint64_t value, const char *trap_name, bool bsd) {
+    uintptr_t resumed_at = r.pc;
+    if (!exec_contains(dyld, resumed_at, 4) ||
+        (u32((const uint8_t *)resumed_at) & 0xffe0001fu) == 0xd4000001u)
+        fail("cannot prove resume without taking another SVC");
+    // XNU's arm64 _SYSCALL_RET_UINT64_T path writes x0, zeros x1,
+    // and clears CPSR.C on entry (bsd/dev/arm/systemcalls.c).
+    const uint64_t carry = UINT64_C(1) << 29;
+    r.regs[0] = value;
+    if (bsd) {
+        r.regs[1] = 0;
+        r.pstate &= ~carry;
+    }
+    write_regs(child, &r);
+    struct user_pt_regs returned = read_regs(child);
+    if (returned.regs[0] != value ||
+        (bsd && (returned.regs[1] != 0 || returned.pstate & carry)))
+        fail("guest syscall writeback mismatch");
+    if (ptrace(PTRACE_SINGLESTEP, child, 0, 0) < 0) sysfail("resume one guest instruction");
+    siginfo_t si = stopped(child, SIGTRAP);
+    r = read_regs(child);
+    if (si.si_code != TRAP_TRACE || r.pc == resumed_at || !exec_contains(dyld, r.pc, 4))
+        fail("dyld resume did not produce a single-step stop in its text");
+    printf("PASS: %s returned guest %s %" PRIu64 "; dyld executed its next instruction",
+           trap_name, bsd ? "thread ID" : "port", value);
+    printf(" result=0x%" PRIx64, (uint64_t)returned.regs[0]);
+    if (bsd) printf(" x1=0x%" PRIx64 " carry=%u", (uint64_t)returned.regs[1],
+                    (unsigned)!!(returned.pstate & carry));
+    putchar('\n');
+}
+
+static void describe_next_message(pid_t child, struct user_pt_regs r, uint32_t reply_port) {
+    if (!mach_selector(r, -31) && !mach_selector(r, -32)) return;
+    printf("Mach message: options=%#" PRIx64 " send_size=%" PRIu64
+           " receive_size=%" PRIu64 " receive_name=%" PRIu64 "\n", (uint64_t)r.regs[1],
+           (uint64_t)r.regs[2], (uint64_t)r.regs[3], (uint64_t)r.regs[4]);
+    if ((r.regs[1] & 2) && r.regs[4] == reply_port)
+        puts("Mach message receives on the allocated reply port");
+    // For a send, inspect only the fixed Darwin message header, never the
+    // message payload or the tracee's pointer in the controller address space.
+    uint32_t header[6];
+    if (!(r.regs[1] & 1) || r.regs[2] < sizeof(header)) return;
+    struct iovec local = {header, sizeof(header)};
+    struct iovec remote = {(void *)(uintptr_t)r.regs[0], sizeof(header)};
+    if (process_vm_readv(child, &local, 1, &remote, 1, 0) == sizeof(header) &&
+        header[1] >= sizeof(header) && header[1] <= r.regs[2])
+        printf("Mach message header: id=%" PRIu32 " remote=%" PRIu32 " local=%" PRIu32
+               "%s\n", header[5], header[2], header[3],
+               header[3] == reply_port ? " (allocated reply port)" : "");
+}
+
+struct guest_thread {
+    uint64_t tpidrro;
+    uint32_t port, send_refs;
+};
+
+static void set_thread_pointer(struct guest_thread *thread, struct user_pt_regs r) {
+    // XNU platform_syscall() takes the subcode from w3 and the base from x0.
+    // Its current-thread PCB setter reserves the low three bits for a CPU
+    // number. This one-thread probe exposes virtual CPU 0. XNU's setter does
+    // not modify the saved general registers or condition flags.
+    if (r.regs[16] != UINT64_C(0x80000000) || (uint32_t)r.regs[3] != 2)
+        fail("fourth trap is not set cthread self; no reply was written");
+    if (r.regs[0] & 7) fail("unaligned cthread base; no reply was written");
+    thread->tpidrro = r.regs[0];
+}
+
+static bool emulate_thread_pointer_read(struct user_pt_regs *r, uint32_t instruction,
+                                        struct guest_thread thread) {
+    // MRS Xt, TPIDRRO_EL0. Linux's NT_ARM_TLS would instead expose
+    // TPIDR_EL0 to a native 64-bit process, so do not change host TLS.
+    if ((instruction & UINT32_C(0xffffffe0)) != UINT32_C(0xd53bd060)) return false;
+    unsigned dst = instruction & 31;
+    if (dst != 31) r->regs[dst] = thread.tpidrro;
+    r->pc += 4;
+    return true;
+}
+
+// XNU bsd/vm/vm_unix.c: shared_region_check_np copies out one mach_vm_offset_t.
+// Only the fixture stack is eligible for this diagnostic's copyout.
+static void copy_cache_base(pid_t child, const struct trace_options *opts, uint64_t address) {
+    if (address < opts->stack_low || address > opts->stack_high - sizeof(uint64_t))
+        fail("cache result outside guest stack");
+    uint64_t word = opts->cache_base;
+    struct iovec local = {&word, sizeof(word)};
+    struct iovec remote = {(void *)(uintptr_t)address, sizeof(word)};
+    if (process_vm_writev(child, &local, 1, &remote, 1, 0) != sizeof(word))
+        fail("cache base copyout failed");
+    word = 0;
+    if (process_vm_readv(child, &local, 1, &remote, 1, 0) != sizeof(word) ||
+        word != opts->cache_base)
+        fail("cache base readback mismatch");
+}
+
+static void copy_stat(pid_t child, uintptr_t dst, const uint8_t *data) {
+    uint8_t bytes[STAT_BYTES];
+    memcpy(bytes, data, sizeof(bytes));
+    struct iovec local = {bytes, sizeof(bytes)}, remote = {(void *)dst, sizeof(bytes)};
+    if (process_vm_writev(child, &local, 1, &remote, 1, 0) != STAT_BYTES ||
+        process_vm_readv(child, &local, 1, &remote, 1, 0) != STAT_BYTES ||
+        memcmp(bytes, data, sizeof(bytes))) fail("stat64 copyout mismatch");
+}
+
+// Only the probe's inherited Linux console is exposed as guest stderr.
+static void console_stat(pid_t child, const struct trace_options *opts, uintptr_t dst) {
+    struct stat st;
+    if (fstat(STDERR_FILENO, &st) || !S_ISCHR(st.st_mode))
+        fail("diagnostic requires a console");
+    if (dst < opts->stack_low || dst > opts->stack_high - STAT_BYTES)
+        fail("console stat outside stack");
+    uint8_t data[STAT_BYTES] = {0};
+    // Darwin user64_stat64: guest console device numbers and host file metadata.
+    uint32_t dev = 2, block = st.st_blksize;
+    uint16_t mode = st.st_mode, links = st.st_nlink;
+    memcpy(data, &dev, 4);
+    memcpy(data + 4, &mode, 2);
+    memcpy(data + 6, &links, 2);
+    memcpy(data + 8, &st.st_ino, 8);
+    memcpy(data + 16, &st.st_uid, 4);
+    memcpy(data + 20, &st.st_gid, 4);
+    memcpy(data + 24, &dev, 4);
+    memcpy(data + 32, &st.st_atim, 16);
+    memcpy(data + 48, &st.st_mtim, 16);
+    memcpy(data + 64, &st.st_ctim, 16);
+    memcpy(data + 112, &block, 4);
+    copy_stat(child, dst, data);
+}
+
+// Only inspect bounded strings in dyld text or on the guest stack. The
+// controller never resolves guest-provided paths on the host.
+static bool cache_stat(pid_t child, const struct trace_options *opts,
+                       const struct image *dyld, struct user_pt_regs *r) {
+    static const char *const paths[CACHE_FILES] = {
+        "/System/Library/Caches/com.apple.dyld/enable-dylibs-to-override-cache",
+        "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.development",
+        "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64",
+        "/System/Library/Caches/com.apple.dyld/no-dyld2-accelerator-tables",
+    };
+    char path[128];
+    uintptr_t src = r->regs[0], dst = r->regs[1];
+    if (!exec_contains(*dyld, src, sizeof(path)) &&
+        (src < opts->stack_low || src > opts->stack_high - sizeof(path)))
+        return false;
+    struct iovec local = {path, sizeof(path)}, remote = {(void *)src, sizeof(path)};
+    if (process_vm_readv(child, &local, 1, &remote, 1, 0) != sizeof(path) ||
+        !memchr(path, 0, sizeof(path))) return false;
+    unsigned i = 0;
+    while (i < CACHE_FILES && strcmp(paths[i], path)) ++i;
+    if (i == CACHE_FILES) return false;
+    const struct cache_record *record = &opts->records[i];
+    unsigned error = 2; // Darwin ENOENT, only for confirmed absence
+    if (record->present) {
+        error = 14; // EFAULT
+        if (dst >= opts->stack_low && dst <= opts->stack_high - STAT_BYTES) {
+            copy_stat(child, dst, record->stat);
+            error = 0;
+        }
+    }
+    const uint64_t carry = UINT64_C(1) << 29;
+    r->regs[0] = error;
+    r->regs[1] = 0;
+    r->pstate = error ? r->pstate | carry : r->pstate & ~carry;
+    write_regs(child, r);
+    *r = read_regs(child);
+    if (r->regs[0] != error || r->regs[1] || !!(r->pstate & carry) != !!error)
+        fail("stat64 register mismatch");
+    printf("stat64: %s x0=%u carry=%u bytes=%u\n", path, error, !!error, error ? 0 : STAT_BYTES);
+    return true;
+}
+
+// Identify the observed 15G77 trieWalk and read_uleb128 instruction layout.
+// This fingerprint selects a tracing optimization only. It never authorizes
+// execution or changes page permissions, signing policy or the syscall filter.
+static bool known_lookup(struct image dyld) {
+    const size_t size = 0x12c34 - 0x129d0;
+    uintptr_t start = dyld.base + 0x129d0;
+    if (!exec_contains(dyld, start, size) ||
+        !exec_contains(dyld, dyld.base + 0x1944, 4) ||
+        !exec_contains(dyld, dyld.base + 0x16a8, 4)) return false;
+    const uint8_t *bytes = (const uint8_t *)start;
+    uint64_t fingerprint = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < size; ++i)
+        fingerprint = (fingerprint ^ bytes[i]) * UINT64_C(1099511628211);
+    return fingerprint == UINT64_C(0x7f0ed47775203eff);
+}
+
+static void run_to_exits(pid_t child, struct user_pt_regs *r,
+                         const uintptr_t *exits, unsigned stops) {
+    struct user_hwdebug_state state = {0};
+    struct iovec io = {&state, 8 + stops * sizeof(state.dbg_regs[0])};
+    // Linux arm64 encode_ctrl_reg: four bytes, execute, EL0, enabled.
+    for (unsigned i = 0; i < stops; ++i) {
+        state.dbg_regs[i].addr = exits[i];
+        state.dbg_regs[i].ctrl = (15u << 5) | (2u << 1) | 1u;
+    }
+    if (ptrace(PTRACE_SETREGSET, child, NT_ARM_HW_BREAK, &io)) sysfail("arm sequence exit stops");
+    if (ptrace(PTRACE_CONT, child, 0, 0)) sysfail("run guest sequence");
+    siginfo_t si = stopped(child, SIGTRAP);
+    *r = read_regs(child);
+    bool matched = false;
+    for (unsigned i = 0; i < stops; ++i) {
+        if (r->pc == state.dbg_regs[i].addr) matched = true;
+        state.dbg_regs[i].ctrl = 0;
+    }
+    if (si.si_code != TRAP_HWBKPT || !matched) fail("unexpected sequence stop");
+    if (ptrace(PTRACE_SETREGSET, child, NT_ARM_HW_BREAK, &io)) sysfail("clear sequence stops");
+}
+
+// Trace only the observed 15G77 loader layout. This fingerprint is a
+// diagnostic selector, never a signature or a process identity.
+static bool known_phases(const struct image *dyld) {
+    if (!exec_contains(*dyld, dyld->base, 0x30000)) return false;
+    const uint8_t *text = (const uint8_t *)dyld->base;
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (unsigned i = 0; i < 0x30000; ++i)
+        hash = (hash ^ text[i]) * UINT64_C(1099511628211);
+    return hash == UINT64_C(0xc7f3068c5df883e5);
+}
+
+static bool trace_binding(pid_t child, const struct image *dyld, struct user_pt_regs *r) {
+    uintptr_t base = dyld->base;
+    uintptr_t start = r->pc - base;
+    uintptr_t end;
+    if (start == 0x10fe4) end = 0x11080; // weak coalescing loop
+    else if (start == 0x19f8c) end = 0x1a118; // bind opcode walk
+    else return false;
+    const uintptr_t exits[] = {base + end, base + 0x1944, base + 0x16a8,
+                               base + 0x2a4b8, base + 0x2a500, base + 0x2a5f8};
+    run_to_exits(child, r, exits, 6);
+    printf("Binding stop: dyld+%#" PRIx64 " -> dyld+%#" PRIx64 "\n",
+           (uint64_t)start, (uint64_t)(r->pc - base));
+    return true;
+}
+
+// 15G77 dyld+0xee24: scan image states until the next match or the end.
+// The nonmatching edge only increments w23 and compares it with w8. Stop
+// before the first state write, call, or epilogue. Neither block uses TLS.
+static bool scan_image_states(pid_t child, const struct image *dyld, struct user_pt_regs *r) {
+    static const uint32_t test[] = {
+        0xf9404e89, 0x78775935, 0xf9405e89, 0x3875692a, 0x7100055f, 0x54000221
+    };
+    static const uint32_t advance[] = {0x110006f7, 0x6b0802ff, 0x54fffd03};
+    uintptr_t pc = r->pc;
+    uint32_t index = r->regs[23], count = r->regs[8];
+    if (pc != dyld->base + 0xee24 || index >= count || count > 65536 ||
+        !exec_contains(*dyld, pc, 0x68) ||
+        memcmp((void *)pc, test, sizeof(test)) ||
+        memcmp((void *)(pc + 0x58), advance, sizeof(advance))) return false;
+    const uintptr_t exits[] = {pc + sizeof(test), pc + 0x64};
+    run_to_exits(child, r, exits, 2);
+    return true;
+}
+
+// Coalesce straight-line A64 instructions in the two larger jobs only.
+// Stop before the branches/exception/system group (including SVC and MRS),
+// exclusive accesses, or any address outside the file-backed text.
+static bool run_linear(pid_t child, const struct image *dyld, struct user_pt_regs *r) {
+    uintptr_t end = r->pc;
+    while (end - r->pc < 256 && exec_contains(*dyld, end, 8)) {
+        uint32_t op = u32((const uint8_t *)end);
+        if ((op & 0x1c000000) == 0x14000000 || (op & 0x3f000000) == 0x08000000)
+            break;
+        end += 4;
+    }
+    if (end - r->pc < 16) return false;
+    run_to_exits(child, r, &end, 1);
+    return true;
+}
+
+// PTRACE_SINGLESTEP loses the exclusive reservation before STXR. Let the
+// guest CPU run the observed LDAXR/CBNZ/STXR/CBNZ loop as one unit. Stop
+// at either exit without changing the guest instructions or the lock.
+static bool run_bounded_sequence(pid_t child, struct image dyld, struct user_pt_regs *r,
+                                 bool lookup) {
+    static const uint32_t sequence[] = {0x885ffc09, 0x35000089, 0x88097c08, 0x35ffffa9};
+    static const uint32_t sequence64[] = {0xc85fff49, 0xb5000089, 0xc809ff48, 0x35ffffa9};
+    static const uint32_t release[] = {0x885f7c01, 0x8809fc1f, 0x35ffffc9};
+    uintptr_t pc = r->pc;
+    if (!exec_contains(dyld, pc, sizeof(sequence) + 8)) return false;
+    // 15G77 dyld+0xf130: a linear table search. The mismatch edge jumps
+    // directly to the increment and unsigned bounds check at +0x98. Execute
+    // only these two exact blocks, stopping before match handling or fallthrough.
+    static const uint32_t compare[] = {0xb9400789, 0x6b13013f, 0x54000481};
+    static const uint32_t advance[] = {0x9100239c, 0xeb17039f, 0x54fffb03};
+    bool scan = pc == dyld.base + 0xf130 && exec_contains(dyld, pc, 0xa8) &&
+        !memcmp((const void *)pc, compare, sizeof(compare)) &&
+        !memcmp((const void *)(pc + 0x98), advance, sizeof(advance)) &&
+        r->regs[23] >= r->regs[28] && r->regs[23] - r->regs[28] <= 1024 * 1024 &&
+        !(r->regs[23] & 7) && !(r->regs[28] & 7);
+    bool unlock = !memcmp((const void *)pc, release, sizeof(release));
+    if (!lookup && !scan && !unlock && memcmp((const void *)pc, sequence, sizeof(sequence)) &&
+        memcmp((const void *)pc, sequence64, sizeof(sequence64))) return false;
+    // The lookup calls only its local ULEB reader on the normal path.
+    // Stop before its RET or at either external error handler's entry.
+    static const uintptr_t lookup_exits[] = {0x12bb0, 0x1944, 0x16a8};
+    unsigned stops = lookup ? 3 : unlock ? 1 : 2;
+    uintptr_t exits[3];
+    for (unsigned i = 0; i < stops; ++i)
+        exits[i] = lookup ? dyld.base + lookup_exits[i] :
+                   scan ? pc + (i ? 0xa4 : 0x0c) :
+                   pc + (unlock ? sizeof(release) : sizeof(sequence)) + i * 4;
+    run_to_exits(child, r, exits, stops);
+    if (!lookup && !scan) printf("Guest lock exit dyld+%#" PRIx64 "\n", (uint64_t)(r->pc - dyld.base));
+    return true;
+}
+
+static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
+                                    struct user_pt_regs r, uint32_t reply_port, struct port_space *ports,
+                                    const struct trace_options *opts) {
+    bool queried_region = false;
+    const unsigned fixture_pid = opts->target ? opts->target->fixture_pid : 2;
+    unsigned stats = 0, writes = 0, clocks = 0, pid_queries = 0;
+    enum { STATUS, CREDENTIALS, REGION, NEXT } event = STATUS;
+    const char *labels[] = {"Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth", "Eleventh", "Twelfth", "Thirteenth"};
+    bool pending_step = false;
+    struct guest_thread thread = {0};
+    set_thread_pointer(&thread, r);
+    uintptr_t return_pc = r.pc;
+    if (!exec_contains(*dyld, return_pc, 4) ||
+        u32((const uint8_t *)return_pc) != UINT32_C(0xd65f03c0)) // ret
+        fail("expected the original platform syscall's ret instruction");
+    const uint64_t nzcv = UINT64_C(0xf0000000);
+    uint64_t x0 = r.regs[0], flags = r.pstate & nzcv;
+    // Explicitly write the original state back at the Linux syscall stop:
+    // the platform syscall has no Darwin return-register changes.
+    write_regs(child, &r);
+    if (ptrace(PTRACE_SINGLESTEP, child, 0, 0) < 0) sysfail("resume after setting cthread");
+    siginfo_t si = stopped(child, SIGTRAP);
+    r = read_regs(child);
+    if (si.si_code != TRAP_TRACE || r.pc == return_pc ||
+        !exec_contains(*dyld, r.pc, 4) ||
+        r.regs[0] != x0 || (r.pstate & nzcv) != flags)
+        fail("set cthread did not resume with unchanged return registers");
+    printf("PASS: set cthread self recorded guest TPIDRRO_EL0=%#" PRIx64
+           "; dyld returned with unchanged x0 and condition flags\n", thread.tpidrro);
+
+    // Observe at most one more actual guest trap or fault. Single-step so we
+    // can supply Darwin's read-only register value whenever dyld reads it,
+    // without patching firmware text or touching Linux's TLS registers.
+    unsigned reads = 0;
+    const bool fast_lookup = opts->system_main && known_lookup(*dyld);
+    unsigned lookups = 0, scans = 0, blocks = 0;
+    const bool large_job = opts->target && opts->target->large_job;
+    const bool phases = large_job && known_phases(dyld);
+    const unsigned budget = opts->system_main ? 786432 : opts->diagnostic ? 196608 : 65536;
+    for (unsigned step = 0; ; ++step) {
+        // Record the CPU's selected target without resuming the tracee there.
+        // Neither mapping is executable until firmware trust is established.
+        if (opts->diagnostic && !(r.pc & 3)) {
+            const char *boundary = NULL;
+            const struct image *image = opts->cache;
+            if (exec_contains(*image, r.pc, 4)) {
+                boundary = "Cache";
+            } else if (opts->system_main && exec_contains(*opts->system_main, r.pc, 4)) {
+                image = opts->system_main;
+                boundary = opts->target->label;
+            }
+            if (boundary) {
+                if (large_job) printf("Completed image scans=%u linear blocks=%u\n", scans, blocks);
+                printf("%s boundary: pc=%#" PRIx64 " offset=%#" PRIx64
+                       " lr=%#" PRIx64 " (stopped before execution)\n",
+                       boundary, (uint64_t)r.pc, (uint64_t)(r.pc - image->base),
+                       (uint64_t)r.regs[30]);
+                return true;
+            }
+        }
+        if (step == budget) break;
+        if (!exec_contains(*dyld, r.pc, 4)) {
+            fprintf(stderr, "Unexpected guest PC=%#" PRIx64 " lr=%#" PRIx64 "\n",
+                    (uint64_t)r.pc, (uint64_t)r.regs[30]);
+            fail("execution left dyld text before the observation boundary");
+        }
+        if (opts->diagnostic && step && step % 32768 == 0)
+            printf("Trace step=%u dyld+%#" PRIx64 " x0=%#" PRIx64 " x1=%#" PRIx64 "\n",
+                   step, (uint64_t)(r.pc - dyld->base), (uint64_t)r.regs[0], (uint64_t)r.regs[1]);
+        if (phases && !pending_step && trace_binding(child, dyld, &r)) continue;
+        if (large_job && !pending_step && scan_image_states(child, dyld, &r)) {
+            ++scans;
+            continue;
+        }
+        bool lookup = fast_lookup && r.pc == dyld->base + 0x129d0;
+        if (opts->diagnostic && run_bounded_sequence(child, *dyld, &r, lookup)) {
+            if (lookup && (++lookups == 1 || lookups % 128 == 0))
+                printf("Symbol lookups: %u stop=dyld+%#" PRIx64 " step=%u\n",
+                       lookups, (uint64_t)(r.pc - dyld->base), step);
+            continue;
+        }
+        if (large_job && !pending_step && run_linear(child, dyld, &r)) {
+            ++blocks;
+            continue;
+        }
+        if (emulate_thread_pointer_read(&r, u32((const uint8_t *)(uintptr_t)r.pc), thread)) {
+            write_regs(child, &r);
+            ++reads;
+            continue;
+        }
+        if (ptrace(PTRACE_SINGLESTEP, child, 0, 0) < 0) sysfail("step to next trap");
+        uintptr_t previous_pc = r.pc;
+        int status = wait_child(child);
+        // A stepped SVC may deliver a pending SIGTRAP after SIGSYS.
+        // Consume at most one, only before the return instruction runs.
+        if (pending_step) {
+            pending_step = false;
+            if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP &&
+                stop_info(child).si_code == SI_USER) {
+                struct user_pt_regs pending = read_regs(child);
+                // Linux can normalize SSBS (bit 12). Preserve the kernel state.
+                if (pending.pc != previous_pc || ((pending.pstate ^ r.pstate) & ~UINT64_C(0x1000)) ||
+                    pending.sp != r.sp || memcmp(pending.regs, r.regs, sizeof(r.regs)))
+                    fail("unexpected register change during pending syscall step");
+                r = pending;
+                puts("Pending step stop at unchanged PC after SIGSYS");
+                continue;
+            }
+        }
+        if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP ||
+            stop_info(child).si_code != TRAP_TRACE) {
+            printf("Emulated TPIDRRO_EL0 reads after set cthread: %u\n", reads);
+            if (decode_stop(child, dyld, writes ? "After stderr" : thread.port ? "After thread self" : queried_region ? "After region path" : pid_queries ? "After getpid" : clocks ? "After time" : labels[event + stats], status, &r)) {
+                if (r.regs[16] == 169)
+                    printf("csops operands: pid=%" PRId32 " op=%" PRIu32 " output=%#" PRIx64
+                           " size=%" PRIu64 "\n", (int32_t)r.regs[0], (uint32_t)r.regs[1],
+                           (uint64_t)r.regs[2], (uint64_t)r.regs[3]);
+                const uint64_t carry = UINT64_C(1) << 29;
+                if (opts->denial && event == STATUS) {
+                    if (r.regs[16] != 169 || r.regs[0] || r.regs[1] || r.regs[3] != 4)
+                        fail("unexpected status request; no reply written");
+                    // No authenticated process state. Deny the request without
+                    // touching the output pointer or returning any signing flags.
+                    r.regs[0] = 1;  // Darwin EPERM
+                    r.regs[1] = 0;
+                    r.pstate |= carry;
+                    write_regs(child, &r);
+                    r = read_regs(child);
+                    if (r.regs[0] != 1 || r.regs[1] || !(r.pstate & carry))
+                        fail("csops denial writeback mismatch");
+                    puts("csops denied: EPERM x0=1 x1=0 carry=1; no status written");
+                    event = CREDENTIALS;
+                    pending_step = true;
+                    continue;
+                }
+                if (opts->credentials && event == CREDENTIALS && r.regs[16] == 327) {
+                    // This fresh, non-set-ID guest has had no credential-changing
+                    // calls. XNU issetugid reports P_SUGID, independent of csops.
+                    r.regs[0] = 0;
+                    r.regs[1] = 0;
+                    r.pstate &= ~carry;
+                    write_regs(child, &r);
+                    r = read_regs(child);
+                    if (r.regs[0] || r.regs[1] || (r.pstate & carry))
+                        fail("issetugid reply mismatch");
+                    puts("issetugid: fresh guest x0=0 x1=0 carry=0");
+                    event = REGION;
+                    pending_step = true;
+                    continue;
+                }
+                if (opts->region && event == REGION && r.regs[16] == 294) {
+                    copy_cache_base(child, opts, r.regs[0]);
+                    r.regs[0] = r.regs[1] = 0;
+                    r.pstate &= ~carry;
+                    write_regs(child, &r);
+                    r = read_regs(child);
+                    if (r.regs[0] || r.regs[1] || (r.pstate & carry))
+                        fail("shared region reply mismatch");
+                    printf("shared_region_check_np: base=%#" PRIx64 " readback OK x0=0 x1=0 carry=0\n",
+                           opts->cache_base);
+                    event = NEXT;
+                    pending_step = true;
+                    continue;
+                }
+                if (opts->records && event == NEXT && stats < CACHE_FILES &&
+                    r.regs[16] == 338 && cache_stat(child, opts, dyld, &r)) {
+                    ++stats;
+                    pending_step = true;
+                    continue;
+                }
+                // XNU 4570 vm_map_msync permits retaining shared pages for
+                // VM_SYNC_KILLPAGES. We share these read-only snapshot pages
+                // with the supervisor after fork. Never zero the anonymous
+                // copy: it has no file pager to restore the original bytes.
+                if (queried_region && r.regs[16] == 75 && r.regs[2] == 5 &&
+                    linkedit_advice(opts->system_main, r.regs[0], r.regs[1])) {
+                    uint64_t addr = r.regs[0], len = r.regs[1];
+                    r.regs[0] = r.regs[1] = 0;
+                    r.pstate &= ~carry;
+                    write_regs(child, &r);
+                    r = read_regs(child);
+                    if (r.regs[0] || r.regs[1] || (r.pstate & carry))
+                        fail("madvise reply mismatch");
+                    printf("madvise: MADV_FREE __LINKEDIT addr=%#" PRIx64 " len=%#" PRIx64
+                           " retained shared pages x0=0 x1=0 carry=0\n", addr, len);
+                    pending_step = true;
+                    continue;
+                }
+                // The diagnostic guest has no DTrace device in its /dev.
+                // dyld 551 registers DOF sections only if this open succeeds.
+                static const char helper[] = "/dev/dtracehelper";
+                if (opts->system_main && queried_region && r.regs[16] == 5 &&
+                    r.regs[1] == 2 && exec_contains(*dyld, r.regs[0], sizeof(helper)) &&
+                    !memcmp((const void *)(uintptr_t)r.regs[0], helper, sizeof(helper))) {
+                    r.regs[0] = 2; // Darwin ENOENT
+                    r.regs[1] = 0;
+                    r.pstate |= carry;
+                    write_regs(child, &r);
+                    r = read_regs(child);
+                    if (r.regs[0] != 2 || r.regs[1] || !(r.pstate & carry))
+                        fail("open register mismatch");
+                    puts("open: /dev/dtracehelper O_RDWR ENOENT x0=2 x1=0 carry=1");
+                    pending_step = true;
+                    continue;
+                }
+                // mach_kernelrpc.c: deallocate a name in the caller's own task.
+                // Only the thread send right has a modeled lifetime here.
+                if (opts->diagnostic && mach_selector(r, -18) && thread.send_refs &&
+                    r.regs[0] == TASK_PORT && r.regs[1] == thread.port) {
+                    --thread.send_refs;
+                    r.regs[0] = 0;
+                    write_regs(child, &r);
+                    r = read_regs(child);
+                    if (r.regs[0]) fail("deallocate register mismatch");
+                    printf("mach_port_deallocate: port=%u send_refs=%u x0=0\n",
+                           thread.port, thread.send_refs);
+                    pending_step = true;
+                    continue;
+                }
+                if (opts->diagnostic && queried_region && mach_selector(r, -27)) {
+                    // ipc_tt.c: thread_self_trap copies out a send right to
+                    // the same thread port on each request, not a new reply port.
+                    if (!thread.send_refs) thread.port = allocate_port(ports);
+                    if (thread.send_refs == UINT16_MAX) fail("thread send reference limit");
+                    ++thread.send_refs;
+                    r.regs[0] = thread.port;
+                    write_regs(child, &r);
+                    r = read_regs(child);
+                    if (r.regs[0] != thread.port) fail("thread port register mismatch");
+                    printf("thread_self_trap: port=%u send_refs=%u\n", thread.port, thread.send_refs);
+                    pending_step = true;
+                    continue;
+                }
+                // XNU proc_pidregionpathinfo2 searches forward for a mapped vnode.
+                // Only the cache has file mappings here; both Mach-O images are
+                // anonymous copies. Never expose Linux supervisor mappings.
+                if (opts->diagnostic && pid_queries && !queried_region &&
+                    r.regs[16] == 336 && r.regs[0] == 2 && r.regs[1] == fixture_pid &&
+                    r.regs[2] == 22 && r.regs[3] == dyld->header &&
+                    r.regs[3] >= opts->cache_end && r.regs[5] == 1272) {
+                    r.regs[0] = 22; // Darwin EINVAL: no mapped vnode at or above address
+                    r.regs[1] = 0;
+                    r.pstate |= carry;
+                    write_regs(child, &r);
+                    r = read_regs(child);
+                    if (r.regs[0] != 22 || r.regs[1] || !(r.pstate & carry))
+                        fail("proc_info register mismatch");
+                    puts("PROC_PIDREGIONPATHINFO2: no mapped vnode; EINVAL carry=1");
+                    queried_region = true;
+                    pending_step = true;
+                    continue;
+                }
+                if (opts->diagnostic && clocks && pid_queries < 8 && r.regs[16] == 20) {
+                    // The isolated fixture has its own PID namespace. Reserve 1 for launchd.
+                    r.regs[0] = fixture_pid;
+                    r.regs[1] = 0;
+                    r.pstate &= ~carry;
+                    write_regs(child, &r);
+                    r = read_regs(child);
+                    if (r.regs[0] != fixture_pid || r.regs[1] || (r.pstate & carry))
+                        fail("getpid register mismatch");
+                    printf("getpid: guest pid=%u x1=0 carry=0\n", fixture_pid);
+                    ++pid_queries;
+                    pending_step = true;
+                    continue;
+                }
+                if (opts->diagnostic && stats >= CACHE_FILES && clocks < 1024 &&
+                    mach_selector(r, -3)) {
+                    // XNU arm64/sleh.c handles -3 before the generic Mach table.
+                    // D10AP uses 24 MHz. CLOCK_MONOTONIC excludes suspended time.
+                    struct timespec now;
+                    if (clock_gettime(CLOCK_MONOTONIC, &now)) sysfail("guest clock");
+                    uint64_t ticks = (uint64_t)now.tv_sec * 24000000 +
+                                     (uint64_t)now.tv_nsec * 24 / 1000;
+                    r.regs[0] = ticks;
+                    write_regs(child, &r);
+                    r = read_regs(child);
+                    if (r.regs[0] != ticks) fail("mach_absolute_time reply mismatch");
+                    printf("mach_absolute_time: ticks=%" PRIu64 " hz=24000000\n", ticks);
+                    ++clocks;
+                    pending_step = true;
+                    continue;
+                }
+                if (opts->diagnostic && stats == CACHE_FILES && r.regs[16] == 339 && r.regs[0] == 2) {
+                    console_stat(child, opts, r.regs[1]);
+                    r.regs[0] = r.regs[1] = 0;
+                    r.pstate &= ~carry;
+                    write_regs(child, &r);
+                    r = read_regs(child);
+                    if (r.regs[0] || r.regs[1] || (r.pstate & carry))
+                        fail("fstat64 register mismatch");
+                    puts("fstat64: console fd=2 bytes=144 x0=0 carry=0");
+                    ++stats;
+                    pending_step = true;
+                    continue;
+                }
+                if (opts->diagnostic && stats == CACHE_FILES + 1 && writes < 32 &&
+                    r.regs[16] == 4 && r.regs[0] == 2 && r.regs[2] && r.regs[2] <= 512) {
+                    unsigned char buf[512];
+                    size_t n = r.regs[2];
+                    uintptr_t src = r.regs[1];
+                    if (src >= opts->stack_low && src <= opts->stack_high - n) {
+                        struct iovec local = {buf, n}, remote = {(void *)src, n};
+                        if (process_vm_readv(child, &local, 1, &remote, 1, 0) == (ssize_t)n) {
+                            printf("Guest stderr: ");
+                            for (size_t i = 0; i < n; ++i)
+                                putchar(buf[i] >= 32 && buf[i] < 127 ? buf[i] : '.');
+                            putchar('\n');
+                            if (fflush(stdout)) fail("console output failed");
+                            r.regs[0] = n;
+                            r.regs[1] = 0;
+                            r.pstate &= ~carry;
+                            write_regs(child, &r);
+                            r = read_regs(child);
+                            if (r.regs[0] != n || r.regs[1] || (r.pstate & carry))
+                                fail("console write reply mismatch");
+                            ++writes;
+                            pending_step = true;
+                            continue;
+                        }
+                    }
+                }
+                describe_next_message(child, r, reply_port);
+                int32_t trap_num = (int32_t)r.regs[16];
+                printf("Next unhandled %s: x16=%" PRId64 " (%" PRId32 ") at pc=%#" PRIx64 "\n",
+                       trap_num < 0 ? "Mach trap" : "Darwin BSD syscall",
+                       (int64_t)r.regs[16], trap_num, (uint64_t)(r.pc - 4));
+            }
+            puts("Stopped at the next guest event without a reply");
+            return true;
+        }
+        r = read_regs(child);
+    }
+    fprintf(stderr, "Trace limit: steps=%u pc=%#" PRIx64 " lr=%#" PRIx64 "\n",
+            budget, (uint64_t)r.pc, (uint64_t)r.regs[30]);
+    return false;
+}
+
+static pid_t filtered_child(void) {
+    pid_t child = fork();
+    if (child < 0) sysfail("fork probe");
+    if (!child) run_child();
+    stopped(child, SIGSTOP);
+    if (ptrace(PTRACE_SETOPTIONS, child, 0, PTRACE_O_EXITKILL) < 0 ||
+        ptrace(PTRACE_CONT, child, 0, 0) < 0) sysfail("start isolated child");
+    siginfo_t si = stopped(child, SIGTRAP);
+    struct user_pt_regs r = read_regs(child);
+    if (si.si_code != TRAP_BRKPT || r.pc != (uintptr_t)relict_dyld_entry_stop)
+        fail("child did not reach its post-filter entry stop");
+    return child;
+}
+
+// Exercise the production filter independently of firmware trust. Use two
+// separate RX pages with an inaccessible guard between them. Linux getpid
+// is harmless if trapping regresses; the trailing BRK makes that a failure.
+static void check_filter(void) {
+    alarm(10);
+    size_t size = (size_t)sysconf(_SC_PAGESIZE);
+    if (!size || size > 65536) fail("invalid page size");
+    uint8_t *base = mmap(NULL, 3 * size, PROT_NONE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    if (base == MAP_FAILED) sysfail("reserve filter test");
+    for (unsigned i = 0; i < 2; ++i) {
+        uint8_t *p = base + i * 2 * size;
+        if (mprotect(p, size, PROT_READ | PROT_WRITE)) sysfail("prepare filter test");
+        const uint32_t code[] = {i ? 0xd4000001u : 0xd4001001u, 0xd4200000u};
+        memcpy(p, code, sizeof(code));
+        __builtin___clear_cache((char *)p, (char *)p + sizeof(code));
+        if (mprotect(p, size, PROT_READ | PROT_EXEC)) sysfail("seal filter test");
+    }
+    pid_t child = filtered_child();
+    for (unsigned i = 0; i < 2; ++i) {
+        uintptr_t site = (uintptr_t)base + i * 2 * size;
+        struct user_pt_regs r = read_regs(child);
+        r.pc = site;
+        r.regs[8] = SYS_getpid;
+        r.regs[16] = 20;
+        write_regs(child, &r);
+        if (ptrace(PTRACE_CONT, child, 0, 0)) sysfail("resume filter test");
+        siginfo_t si = stopped(child, SIGSYS);
+        r = read_regs(child);
+        if (si.si_code != 1 || si.si_arch != AUDIT_ARCH_AARCH64 ||
+            si.si_syscall != SYS_getpid || r.pc != site + 4 || r.regs[16] != 20)
+            fail("unexpected filter test stop");
+    }
+    if (kill(child, SIGKILL)) sysfail("terminate filter test");
+    int status = wait_child(child);
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) fail("filter test cleanup");
+    munmap(base, 3 * size);
+    alarm(0);
+    puts("PASS: SIGSYS intercepted Darwin and Linux SVC in separate mappings");
+}
+
+static int probe(struct image dyld, uintptr_t sp, bool trace_reply_port, bool trace_thread_id,
+                  bool trace_thread_pointer, const struct trace_options *opts) {
+    fflush(stdout);
+    alarm(opts->system_main ? 360 : opts->diagnostic ? 150 : 20);
+    pid_t child = filtered_child();
+    bool observed = true;
+    struct user_pt_regs r = read_regs(child);
+    // Preserve only the host's user-mode PSTATE. Darwin gets a clean register
+    // file and the exact entry stack, with neither a host return address nor TLS register.
+    r = (struct user_pt_regs){.pc = dyld.entry, .sp = sp, .pstate = r.pstate};
+    write_regs(child, &r);
+    if (ptrace(PTRACE_CONT, child, 0, 0) < 0) sysfail("enter dyld");
+    r = capture_trap(child, &dyld, "First");
+    if (!mach_selector(r, -28)) fail("first trap is not task_self_trap; no reply was written");
+    reply_and_step(child, dyld, r, TASK_PORT, "task_self_trap", false);
+    if (trace_reply_port) {
+        if (ptrace(PTRACE_CONT, child, 0, 0) < 0) sysfail("continue to second trap");
+        r = capture_trap(child, &dyld, "Second");
+        if (!mach_selector(r, -26)) fail("second trap is not mach_reply_port; no reply was written");
+        struct port_space ports = {.next = TASK_PORT + 1};
+        uint32_t reply_port = allocate_port(&ports);
+        reply_and_step(child, dyld, r, reply_port, "mach_reply_port", false);
+        if (ptrace(PTRACE_CONT, child, 0, 0) < 0) sysfail("continue to third trap");
+        r = capture_trap(child, &dyld, "Third");
+        describe_next_message(child, r, reply_port);
+        if (trace_thread_id) {
+            // This child has exactly one guest thread; its ID never changes.
+            const uint64_t main_thread_id = 1;
+            if (r.regs[16] != 372) fail("third trap is not thread_selfid; no reply was written");
+            reply_and_step(child, dyld, r, main_thread_id, "thread_selfid", true);
+            if (ptrace(PTRACE_CONT, child, 0, 0) < 0) sysfail("continue to fourth trap");
+            r = capture_trap(child, &dyld, "Fourth");
+            if (trace_thread_pointer)
+                observed = trace_after_set_cthread(child, &dyld, r, reply_port, &ports, opts);
+            else
+                puts("Stopped at fourth trap without a reply");
+        } else {
+            puts("Stopped at third trap without a reply");
+        }
+    }
+    if (kill(child, SIGKILL)) sysfail("terminate traced child");
+    int status = wait_child(child);
+    if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL)
+        fail("unexpected traced child status during cleanup");
+    alarm(0);
+    printf("Traced child wait status: %#x (supervisor stopped the child)\n", status);
+    if (!observed) {
+        fflush(stdout);
+        fail("instruction budget exhausted before the next dyld event");
+    }
+    return 0;
+}
+#endif
+
+// Inherit the verifier's immutable snapshots, never re-open the source
+// tree. Seals establish immutability only; this interface is map-only.
+static char *sealed_path(const char *arg) {
+    char *end, *path;
+    errno = 0;
+    long fd = strtol(arg, &end, 10);
+    if (errno || end == arg || *end || fd < 3 || fd > INT32_MAX)
+        fail("invalid snapshot descriptor");
+    int required = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+    int seals = fcntl((int)fd, F_GET_SEALS);
+    if (seals < 0 || (seals & required) != required)
+        fail("expected immutable snapshot descriptor");
+    if (asprintf(&path, "/proc/self/fd/%ld", fd) < 0) sysfail("snapshot path");
+    return path;
+}
+
+int main(int argc, char **argv) {
+#ifdef __aarch64__
+    if (argc == 2 && !strcmp(argv[1], "--check-filter")) {
+        check_filter();
+        return 0;
+    }
+#endif
+    bool sealed = argc > 1 && !strcmp(argv[1], "--sealed");
+    if (sealed && argc != 6) return 2;
+    bool diagnostic = argc == 5 && !strcmp(argv[3], "--console");
+    const struct system_target *target = NULL;
+    const char *prefix = diagnostic ? "--" : "--map-";
+    if ((argc == 3 || diagnostic || sealed) && !strncmp(argv[2], prefix, strlen(prefix))) {
+        const char *name = argv[2] + strlen(prefix);
+        for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); ++i) {
+            if (!strcmp(name, targets[i].option)) {
+                target = &targets[i];
+                break;
+            }
+        }
+    }
+    const char *system_path = target ? target->path : NULL;
+    bool map_only = argc == 4 && !strcmp(argv[3], "--map-only");
+    bool trace_reply_port = argc == 4 && !strcmp(argv[3], "--reply-port");
+    bool trace_thread_id = argc == 4 && !strcmp(argv[3], "--thread-id");
+    bool private_data = diagnostic || (argc == 5 && !strcmp(argv[3], "--cache-data"));
+    bool trace_stat = private_data || (argc == 5 && !strcmp(argv[3], "--cache-stat"));
+    bool region = trace_stat || (argc == 4 && !strcmp(argv[3], "--region"));
+    bool credentials = region || (argc == 4 && !strcmp(argv[3], "--credentials"));
+    bool test_denial = credentials || (argc == 4 && !strcmp(argv[3], "--test-csops-denial"));
+    bool trace_thread_pointer = test_denial || (argc == 4 && !strcmp(argv[3], "--thread-pointer"));
+    bool fixture_mode = map_only || trace_reply_port || trace_thread_id || trace_thread_pointer;
+    if (!system_path && (!fixture_mode || !strncmp(argv[2], "--", 2))) {
+        fprintf(stderr, "usage: %s --sealed --map-TARGET DYLD_FD MAIN_FD CACHE_FD\n", argv[0]);
+        fprintf(stderr, "usage: %s PREPARED_ROOT --map-launchd | --map-springboard | --map-backboardd | "
+                        "(--launchd|--backboardd|--springboard) --console METADATA | IOS_MAIN_MACHO "
+                        "[--map-only|--reply-port|--thread-id|--thread-pointer|--test-csops-denial|--credentials|--region|--cache-stat METADATA|--cache-data METADATA|--console METADATA]\n", argv[0]);
+        return 2;
+    }
+    page = sysconf(_SC_PAGESIZE);
+    if (page < 4096 || page > DARWIN_PAGE || (page & (page - 1)))
+        fail("unsupported host page size");
+    char *dyld_path, *cache_path, *main_path = NULL;
+    if (sealed) {
+        dyld_path = sealed_path(argv[3]);
+        main_path = sealed_path(argv[4]);
+        cache_path = sealed_path(argv[5]);
+    } else {
+        if (asprintf(&dyld_path, "%s/usr/lib/dyld", argv[1]) < 0 ||
+            asprintf(&cache_path, "%s/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64", argv[1]) < 0)
+            sysfail("construct firmware paths");
+        if (system_path && asprintf(&main_path, "%s%s", argv[1], system_path) < 0)
+            sysfail("construct system executable path");
+    }
+    bool inspect_only = map_only || (target && !diagnostic);
+    struct image dyld = map_macho(dyld_path, DYLINKER, inspect_only);
+    struct image main = map_macho(system_path ? main_path : argv[2],
+                                  system_path ? SYSTEM_MAIN : credentials ? FRESH_FIXTURE : FIXTURE,
+                                  inspect_only);
+    if (target)
+        printf("%s %s entry=%#" PRIx64 " (map only)\n", target->label,
+               main.relative_entry ? "LC_MAIN" : "LC_UNIXTHREAD", main.entry);
+    free(main_path);
+    size_t cache_size;
+    struct image cache = map_cache(cache_path, &cache_size, private_data);
+    map_darwin_commpage();
+    free(dyld_path);
+    free(cache_path);
+    struct trace_options opts = {
+        .diagnostic = diagnostic, .denial = test_denial, .credentials = credentials,
+        .region = region, .cache_base = cache.base, .cache_end = cache.high, .cache = &cache,
+        .system_main = target && diagnostic ? &main : NULL, .target = target
+    };
+    struct cache_record records[CACHE_FILES];
+    if (trace_stat) {
+        struct file metadata = open_image(argv[4]);
+        if (metadata.size != sizeof(records)) fail("invalid cache metadata size");
+        memcpy(records, metadata.data, sizeof(records));
+        close_image(metadata);
+        for (unsigned i = 0; i < CACHE_FILES; ++i)
+            if (records[i].present > 1 || (!records[i].present &&
+                memcmp(records[i].stat, (uint8_t[STAT_BYTES]){0}, STAT_BYTES))) fail("invalid cache metadata presence");
+        if (!records[2].present || u64(records[2].stat + 96) != cache_size)
+            fail("cache metadata does not match mapped file size");
+        opts.records = records;
+    }
+    if (region && (cache.segments[0].va != cache.base || cache.segments[0].off ||
+                   !(cache.segments[0].prot & PROT_READ)))
+        fail("cache header is not the first readable mapping");
+    uintptr_t sp = build_stack(main.header, system_path ? system_path : "/relict/entry-probe", &opts);
+    printf("Mapped: dyld=%zu main=%zu cache=%zu (inactive) entry=%#" PRIx64 " stack=%#" PRIxPTR "\n",
+           dyld.count, main.count, cache.count, dyld.entry, sp);
+    if (system_path && !diagnostic) {
+        const uint64_t *words = (const uint64_t *)sp;
+        printf("Map only: argv[0]=%s apple[0]=%s\n",
+               (const char *)(uintptr_t)words[2], (const char *)(uintptr_t)words[5]);
+        return 0;
+    }
+    if (target) {
+        printf("Entering dyld for a mapped %s (%s entry=%#" PRIx64 ")\n",
+               system_path, strrchr(system_path, '/') + 1, main.entry);
+    }
+    if (map_only) return 0;
+#ifdef __aarch64__
+    return probe(dyld, sp, trace_reply_port || trace_thread_id || trace_thread_pointer,
+                 trace_thread_id || trace_thread_pointer, trace_thread_pointer, &opts);
+#else
+    fail("dyld execution requires Linux AArch64");
+#endif
+    return 0;
+}

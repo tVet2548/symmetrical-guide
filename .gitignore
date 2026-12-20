@@ -1,0 +1,15 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+core-vm/third_party/
+
+/app/relict-native/
+/core-sandbox/target/
+/core-sandbox/Cargo.lock
+/app/.cxx/
+/.gradle/

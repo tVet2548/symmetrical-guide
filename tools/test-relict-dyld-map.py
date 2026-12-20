@@ -1,0 +1,216 @@
+"""Host-only regression for mapping permissions; no guest instructions run.
+
+Pass a host build of tools/relict-dyld-probe.c and optionally a host build of
+tools/test-relict-dyld-permissions.c to inspect actual Linux page protections.
+"""
+from contextlib import ExitStack
+import errno
+import fcntl
+import os
+from pathlib import Path
+import runpy
+import struct
+import subprocess
+import sys
+import tempfile
+
+PAGE = 0x4000
+CACHE = Path("System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64")
+
+
+def macho(kind, vmaddr, maximum, *extra):
+    segment = struct.pack("<II16s4Q4I", 0x19, 72, b"__TEXT", vmaddr, PAGE, 0, PAGE,
+                          maximum, 5, 0, 0)
+    if kind == 7:
+        # LC_UNIXTHREAD with ARM_THREAD_STATE64 and an in-segment entry.
+        entry = struct.pack("<4I33Q2I", 5, 288, 6, 68, *([0] * 32), vmaddr + 0x1000, 0, 0)
+    else:
+        entry = struct.pack("<III20s", 0xE, 32, 12, b"/usr/lib/dyld\0")
+    commands = segment + entry + b"".join(extra)
+    header = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, kind, 2 + len(extra), len(commands), 0, 0)
+    return (header + commands).ljust(PAGE, b"\0")
+
+
+def cache(maximum):
+    header = struct.pack("<16s4I", b"dyld_v1   arm64", 32, 1, 0, 0)
+    mapping = struct.pack("<3Q2I", 0x180000000, PAGE, 0, maximum, 5)
+    return (header + mapping).ljust(PAGE, b"\0")
+
+
+def check_snapshots(probe, paths):
+    provenance = runpy.run_path(str(Path(__file__).with_name("relict-provenance.py")))
+    with ExitStack() as stack:
+        def copy(path, output):
+            return output.write(path.read_bytes())
+
+        fds = [provenance["snapshot"](stack, copy, path) for path in paths]
+        for fd in fds:
+            for change in (lambda: os.pwrite(fd, b"X", 0), lambda: os.ftruncate(fd, 0)):
+                try:
+                    change()
+                except OSError as exc:
+                    if exc.errno != errno.EPERM:
+                        raise
+                else:
+                    raise AssertionError("sealed file was mutable")
+
+        def invoke(descriptors, mode="--map-launchd"):
+            return subprocess.run([probe, "--sealed", mode, *map(str, descriptors)],
+                                  pass_fds=descriptors, capture_output=True, text=True, timeout=10)
+
+        mutable = os.memfd_create("mutable", os.MFD_ALLOW_SEALING)
+        stack.callback(os.close, mutable)
+        os.write(mutable, paths[1].read_bytes())
+        fcntl.fcntl(mutable, fcntl.F_ADD_SEALS, fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK)
+        for i in range(3):
+            bad = fds.copy()
+            bad[i] = mutable
+            result = invoke(bad)
+            if result.returncode != 1 or "immutable snapshot" not in result.stderr:
+                raise AssertionError(result)
+        if invoke(fds, "--launchd").returncode != 2:
+            raise AssertionError("sealed interface accepted execution")
+        original = paths[1].read_bytes()
+        paths[1].write_bytes(b"replaced after verification")
+        result = invoke(fds)
+        paths[1].write_bytes(original)
+        if (result.returncode or "argv[0]=/sbin/launchd" not in result.stdout or
+                "Launchd LC_MAIN entry=0x100001000 (map only)" not in result.stdout):
+            raise AssertionError(result)
+    print("PASS: sealed mappings survive source replacement and reject mutable descriptors")
+
+
+def main():
+    probe = Path(sys.argv[1]).resolve(strict=True)
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        dylinker = root / "usr/lib/dyld"
+        dylinker.parent.mkdir(parents=True)
+        executable = root / "main"
+        cache_path = root / CACHE
+        cache_path.parent.mkdir(parents=True)
+        dylinker.write_bytes(macho(7, 0, 5))
+
+        for label, macho_max, cache_max, status, line in (
+            ("valid baseline", 5, 5, 0, "Mapped: dyld=1 main=1 cache=1 (inactive)"),
+            ("Mach-O initial execute exceeds maximum", 1, 5, 1,
+             "invalid Mach-O segment protection limits"),
+            ("cache initial execute exceeds maximum", 5, 1, 1,
+             "invalid shared-cache protection limits"),
+        ):
+            executable.write_bytes(macho(2, 0x100000000, macho_max))
+            cache_path.write_bytes(cache(cache_max))
+            result = subprocess.run([probe, root, executable, "--map-only"],
+                                    capture_output=True, text=True, timeout=10, check=False)
+            output = result.stdout + result.stderr
+            if result.returncode != status or line not in output:
+                raise AssertionError((label, result.returncode, output))
+            print(f"PASS: {label}")
+
+        for mode in (0o4600, 0o2600):
+            executable.chmod(mode)
+            result = subprocess.run([probe, root, executable, "--credentials"],
+                                    capture_output=True, text=True, timeout=10)
+            if result.returncode != 1 or "set-ID fixture unsupported" not in result.stderr:
+                raise AssertionError(result)
+        executable.chmod(0o600)
+        print("PASS: credential trace rejects set-ID images")
+
+        # A bad chain must stop before any guest instruction or metadata lookup.
+        raw = bytearray(3 * PAGE)
+        struct.pack_into("<16s4I", raw, 0, b"dyld_v1   arm64", 248, 3, 0, 0)
+        for i, prot in enumerate((5, 3, 1)):
+            struct.pack_into("<3Q2I", raw, 248 + 32 * i, 0x180000000 + i * PAGE,
+                             PAGE, i * PAGE, prot, prot)
+        struct.pack_into("<QQ", raw, 56, PAGE * 2, 48)
+        struct.pack_into("<6I2Q4H", raw, PAGE * 2, 2, 4096, 40, 4, 48, 0,
+                         0xffff0000000000, 0, 0, 0x4000, 0x4000, 0x4000)
+        for delta, reason in ((4, "overlapping cache chain"), (4096, "cache chain outside page")):
+            struct.pack_into("<Q", raw, PAGE, delta << 38)
+            cache_path.write_bytes(raw)
+            result = subprocess.run([probe, root, executable, "--cache-data", root / "unused"],
+                                    capture_output=True, text=True, timeout=10)
+            if result.returncode != 1 or reason not in result.stderr or cache_path.read_bytes() != raw:
+                raise AssertionError(result)
+        print("PASS: invalid v2 chains rejected without modifying the cache")
+
+        launchd = root / "sbin/launchd"
+        launchd.parent.mkdir(exist_ok=True)
+        cache_path.write_bytes(cache(5))
+        def lc_main(offset):
+            return struct.pack("<IIQQ", 0x80000028, 24, offset, 0)
+
+        base = 0x100000000
+        launchd.write_bytes(macho(2, base, 5, lc_main(0x1000)))
+        result = subprocess.run([probe, root, "--map-launchd"], check=True,
+                                capture_output=True, text=True, timeout=10)
+        if "argv[0]=/sbin/launchd apple[0]=executable_path=/sbin/launchd" not in result.stdout:
+            raise AssertionError(result.stdout)
+        if "LC_MAIN entry=0x100001000" not in result.stdout:
+            raise AssertionError(result.stdout)
+        check_snapshots(probe, [dylinker, launchd, cache_path])
+        for mode, path in (
+            ("--map-springboard", "/System/Library/CoreServices/SpringBoard.app/SpringBoard"),
+            ("--map-backboardd", "/usr/libexec/backboardd"),
+        ):
+            executable = root / path[1:]
+            executable.parent.mkdir(parents=True, exist_ok=True)
+            executable.write_bytes(launchd.read_bytes())
+            result = subprocess.run([probe, root, mode], check=True, capture_output=True,
+                                    text=True, timeout=10)
+            if f"argv[0]={path} apple[0]=executable_path={path}" not in result.stdout:
+                raise AssertionError(result.stdout)
+            rejected = subprocess.run([probe, root, mode, "--console", "metadata"],
+                                      capture_output=True, timeout=10)
+            if rejected.returncode != 2:
+                raise AssertionError(rejected)
+            console_mode = mode.replace("--map-", "--")
+            for bits in (0o4600, 0o2600):
+                executable.chmod(bits)
+                rejected = subprocess.run([probe, root, console_mode, "--console", "metadata"],
+                                          capture_output=True, text=True, timeout=10)
+                if rejected.returncode != 1 or "set-ID fixture unsupported" not in rejected.stderr:
+                    raise AssertionError(rejected)
+            executable.chmod(0o600)
+        print("PASS: SpringBoard and backboardd paths, mode isolation and set-ID rejection")
+        thread = struct.pack("<4I33Q2I", 5, 288, 6, 68, *([0] * 32), base + 0x2000, 0, 0)
+        launchd.write_bytes(macho(2, base, 5, thread))
+        result = subprocess.run([probe, root, "--map-launchd"], check=True,
+                                capture_output=True, text=True, timeout=10)
+        if "LC_UNIXTHREAD entry=0x100002000" not in result.stdout:
+            raise AssertionError(result.stdout)
+        for commands in ((), (lc_main(0),), (lc_main(0x1001),), (lc_main(PAGE),),
+                         (lc_main(2**64 - 1),), (lc_main(0x1000), lc_main(0x2000))):
+            launchd.write_bytes(macho(2, base, 5, *commands))
+            result = subprocess.run([probe, root, "--map-launchd"], capture_output=True,
+                                    text=True, timeout=10)
+            if result.returncode != 1 or "system executable entry" not in result.stderr:
+                raise AssertionError(result)
+        print("PASS: launchd entry forms, missing, header, alignment, range, overflow, duplicate")
+        launchd.write_bytes(dylinker.read_bytes())
+        result = subprocess.run([probe, root, "--map-launchd"], capture_output=True,
+                                text=True, timeout=10)
+        if result.returncode != 1 or "unsupported thin ARM64" not in result.stderr:
+            raise AssertionError(result)
+        print("PASS: launchd stack identity and wrong image rejection")
+
+        if len(sys.argv) > 2:
+            permissions = Path(sys.argv[2]).resolve(strict=True)
+            # Last page includes zero-fill, so only the first is eligible.
+            for prot in (3, 1):
+                linkedit = struct.pack("<II16s4Q4I", 0x19, 72, b"__LINKEDIT",
+                                       base + PAGE, 2 * PAGE, PAGE, PAGE + 1, prot, prot, 0, 0)
+                launchd.write_bytes(macho(2, base, 5, lc_main(0x1000), linkedit)
+                                    + bytes(PAGE + 1))
+                if prot == 3:
+                    rejected = subprocess.run([probe, root, "--map-launchd"], text=True,
+                                              capture_output=True, timeout=10)
+                    if rejected.returncode != 1 or "invalid read-only __LINKEDIT" not in rejected.stderr:
+                        raise AssertionError(rejected)
+            struct.pack_into("<Q", raw, PAGE, 0)
+            cache_path.write_bytes(raw)
+            subprocess.run([permissions, launchd, dylinker, cache_path], check=True, timeout=10)
+
+
+if __name__ == "__main__":
+    main()

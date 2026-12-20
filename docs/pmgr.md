@@ -1,0 +1,7 @@
+<!-- coderabbit-ai-generated:v1 -->
+
+# D10AP bridge byte counters (15G77)
+
+The extracted devicetree.d10ap.raw and the VM's devicetree.raw match (SHA-256 c0e7bce16037aa10d1add24d694f54cca6ee03500c49a0a14d81482d4256882a). All 146072 bytes parse as an Apple tree. /arm-io ranges at 0x584c translate the second window identically. /arm-io/pmgr (node 0x5c90, compatible pmgr1,t8010 at 0x6890) owns reg[21] at 0x81f8: base 0x600010000, size 0x5000. The VM formerly used only reg[0] for PMGR. bridge-reg-index (0x62b8) is 10, bridge-counter-version (0x6218) is 1. Of 14 bridge-counters entries (0x644c), entries 4 and 11 have offset 0x4000; the observed range matches 10 + 11. No separate device label was found.
+
+Kernel PCs below omit 0xfffffff000000000. See [ApplePMGR string mapping](sep_real_firmware.md). _enableBridgeByteCounters saves Boolean arguments w2/w3 at 0x69c0ecc–ed0. At 0x69c0fac–fbc it reads the u16 offset and combines the first Boolean with bit 1 when the second is true. Thus 3 means both requested, not a power acknowledgement. 0x69c0fc0–fe4 selects +0x104 on this path and writes both that and +0x100 as u32, returning at 0x69c0ff8 without polling. _readBridgeByteCounters reads u64 at +0x110 and +0x108 (0x69c1120/1130). The VM has no bridge traffic accounting: model idle counts of zero, keep control words separate. No ready bits, reset semantics or causal link to a boot stall established.

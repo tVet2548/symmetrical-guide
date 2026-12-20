@@ -1,0 +1,13 @@
+[package]
+name = "relict-shim"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+core_sandbox = { path = "../core-sandbox" }
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[features]
+fixture = []
