@@ -1,0 +1,101 @@
+name: Relict ARM64 Launchd Trace
+
+on:
+  workflow_dispatch:
+    inputs:
+      dmg_url:
+        description: Optional HTTPS URL to a local/mirrored 15G77 System DMG (048-19711-075.dmg)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  arm64-trace:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      IPSW_URL: https://updates.cdn-apple.com/2018/ios/091-74947-20180709-8142FEBA-7C1C-11E8-B207-AC5B544C24EB/iPhone_4.7_P3_11.0_11.4.1_15G77_Restore.ipsw
+      IPSW_SHA256: 898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116
+      SYSTEM_DMG: 048-19711-075.dmg
+      DMG_PATH: /tmp/048-19711-075.dmg
+      PROBE_BIN: /tmp/relict-dyld-probe
+      PERMS_BIN: /tmp/relict-dyld-perms
+      TRACE_LOG: /tmp/relict-arm64-trace.log
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ARM64 build, signature, and DMG dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            curl \
+            dmg2img \
+            libfsapfs1t64 \
+            openssl \
+            p7zip-full \
+            python3 \
+            python3-cryptography \
+            unzip
+          sudo ldconfig
+
+      - name: Compile probe and permissions test natively on ARM64
+        run: |
+          uname -m
+          cc --version | head -n 1
+          cc -std=c11 -Wall -Wextra -Werror -O2 tools/relict-dyld-probe.c -o "$PROBE_BIN"
+          cc -std=c11 -Wall -Wextra -Werror -O2 tools/test-relict-dyld-permissions.c -o "$PERMS_BIN"
+
+      - name: Run ARM64 seccomp filter and unit tests
+        run: |
+          "$PROBE_BIN" --check-filter
+          python3 -B tools/test-relict-dyld-map.py "$PROBE_BIN" "$PERMS_BIN"
+          python3 -B tools/test-verify-macho-signature.py
+          python3 -B tools/test-relict-cache-integrity.py
+          python3 -B tools/test-relict-apple-manifest.py
+          python3 -B tools/test-relict-firmware-preflight.py
+          python3 -B tools/test-check-relict-dyld-trace.py
+          python3 -B tools/test-relict-apple-cms.py
+
+      - name: Fetch and extract 15G77 System DMG
+        env:
+          DMG_URL: ${{ inputs.dmg_url }}
+        run: |
+          set -euo pipefail
+          rm -f "$DMG_PATH" /tmp/15G77.ipsw
+          if [ -n "$DMG_URL" ]; then
+            case "$DMG_URL" in
+              https://*) ;;
+              *)
+                echo "Error: dmg_url must use https://" >&2
+                exit 1
+                ;;
+            esac
+            echo "Fetching System DMG from provided HTTPS URL..."
+            curl -fSL --retry 3 --retry-delay 5 "$DMG_URL" -o "$DMG_PATH"
+          else
+            echo "Fetching official 15G77 IPSW from Apple CDN..."
+            curl -fSL --retry 3 --retry-delay 5 "$IPSW_URL" -o /tmp/15G77.ipsw
+            echo "$IPSW_SHA256  /tmp/15G77.ipsw" | sha256sum -c -
+            echo "Extracting $SYSTEM_DMG..."
+            unzip -j /tmp/15G77.ipsw "$SYSTEM_DMG" -d /tmp
+            rm -f /tmp/15G77.ipsw
+          fi
+          ls -lh "$DMG_PATH"
+
+      - name: Run verified sealed ARM64 launchd trace
+        run: |
+          set -o pipefail
+          python3 -B tools/relict-provenance.py "$DMG_PATH" "$PROBE_BIN" --trace --target launchd 2>&1 | tee "$TRACE_LOG"
+
+      - name: Upload ARM64 trace log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relict-arm64-trace-log
+          path: /tmp/relict-arm64-trace.log
+          if-no-files-found: warn
+          retention-days: 14
