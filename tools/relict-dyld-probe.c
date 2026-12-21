@@ -403,6 +403,192 @@ static uintptr_t build_stack(uintptr_t header, const char *path, struct trace_op
     return sp;
 }
 
+// XNU 4570 osfmk/kern/cs_blobs.h, sys/codesign.h, sys/errno.h, sys/sysctl.h.
+enum {
+    CS_OPS_STATUS = 0,
+    CS_VALID = 0x00000001u,
+    CS_PLATFORM_BINARY = 0x04000000u,
+    CS_SIGNED = 0x20000000u,
+    DARWIN_EPERM = 1,
+    DARWIN_ENOENT = 2,
+    DARWIN_EIO = 5,
+    DARWIN_ENOMEM = 12,
+    DARWIN_EFAULT = 14,
+    DARWIN_EINVAL = 22,
+    DARWIN_KERN_SUCCESS = 0,
+    DARWIN_KERN_INVALID_ADDRESS = 1,
+    DARWIN_MAX_BOOTSTRAP_REPLY_PORTS = 256,
+    SYSCTL_SYNTHETIC_BASE = 0x1000,
+    SYSCTL_CTL_MAXNAME = 12,
+    SYSCTL_MAX_NAME_LEN = 128,
+    D10AP_TIMEBASE_NUMER = 125,
+    D10AP_TIMEBASE_DENOM = 3,
+    D10AP_TIMEBASE_HZ = 24000000,
+};
+
+#if defined(__aarch64__) || defined(RELICT_PROBE_TEST_HELPERS)
+static bool image_range_ok(const struct image *im, uint64_t addr, size_t len, bool write) {
+    if (!im || !len) return false;
+    for (size_t i = 0; i < im->count; ++i) {
+        struct segment s = im->segments[i];
+        if (write ? !(s.prot & PROT_WRITE) : !(s.prot & PROT_READ)) continue;
+        uintptr_t base = im->base + (s.va - im->low);
+        uint64_t limit = (s.prot & PROT_WRITE) ? s.size : (s.bytes > s.size ? s.size : s.bytes);
+        if (addr >= base && fits(addr - base, len, limit)) return true;
+    }
+    return false;
+}
+
+static bool guest_range_ok(const struct trace_options *opts, const struct image *dyld,
+                           uint64_t addr, size_t len, bool write) {
+    if (!opts || !len) return false;
+    if (addr >= opts->stack_low && addr <= opts->stack_high && len <= opts->stack_high - addr)
+        return true;
+    if (image_range_ok(dyld, addr, len, write)) return true;
+    if (image_range_ok(opts->cache, addr, len, write)) return true;
+    if (image_range_ok(opts->system_main, addr, len, write)) return true;
+    return false;
+}
+
+enum sysctl_kind { SYSCTL_STR, SYSCTL_I32, SYSCTL_I64, SYSCTL_BOOTTIME, SYSCTL_USRSTACK64 };
+struct sysctl_entry {
+    const char *name;
+    int oid0, oid1;
+    enum sysctl_kind kind;
+    const char *str_val;
+    int64_t int_val;
+};
+
+// Stateless read-only 15G77 / D10AP (iPhone9,1, XNU 4570.71.2) sysctl values.
+static const struct sysctl_entry sysctl_entries[] = {
+    {"kern.ostype", 1, 1, SYSCTL_STR, "Darwin", 0},
+    {"kern.osrelease", 1, 2, SYSCTL_STR, "17.7.0", 0},
+    {"kern.osrevision", 1, 3, SYSCTL_I32, NULL, 199506},
+    {"kern.version", 1, 4, SYSCTL_STR,
+     "Darwin Kernel Version 17.7.0: Mon Jun 18 20:49:10 PDT 2018; "
+     "root:xnu-4570.71.2~1/RELEASE_ARM64_T8010", 0},
+    {"kern.maxvnodes", 1, 5, SYSCTL_I32, NULL, 10240},
+    {"kern.maxproc", 1, 6, SYSCTL_I32, NULL, 1000},
+    {"kern.maxfiles", 1, 7, SYSCTL_I32, NULL, 10240},
+    {"kern.argmax", 1, 8, SYSCTL_I32, NULL, 262144},
+    {"kern.securelevel", 1, 9, SYSCTL_I32, NULL, 0},
+    {"kern.hostname", 1, 10, SYSCTL_STR, "iPhone", 0},
+    {"kern.hostid", 1, 11, SYSCTL_I32, NULL, 0},
+    {"kern.boottime", 1, 21, SYSCTL_BOOTTIME, NULL, 0},
+    {"kern.maxfilesperproc", 1, 29, SYSCTL_I32, NULL, 10240},
+    {"kern.maxprocperuid", 1, 30, SYSCTL_I32, NULL, 709},
+    {"kern.usrstack64", 1, 59, SYSCTL_USRSTACK64, NULL, 0},
+    {"kern.osversion", 1, 65, SYSCTL_STR, "15G77", 0},
+    {"kern.osproductversion", 0, 0, SYSCTL_STR, "11.4.1", 0},
+    {"kern.osreleasetype", 0, 0, SYSCTL_STR, "User", 0},
+    {"kern.bootargs", 0, 0, SYSCTL_STR, "", 0},
+    {"kern.development", 0, 0, SYSCTL_I32, NULL, 0},
+    {"kern.secure_kernel", 0, 0, SYSCTL_I32, NULL, 1},
+    {"kern.willshutdown", 0, 0, SYSCTL_I32, NULL, 0},
+    {"kern.bootsessionuuid", 0, 0, SYSCTL_STR, "15677000-0000-4000-8000-000000000001", 0},
+    {"hw.machine", 6, 1, SYSCTL_STR, "iPhone9,1", 0},
+    {"hw.model", 6, 2, SYSCTL_STR, "D10AP", 0},
+    {"hw.ncpu", 6, 3, SYSCTL_I32, NULL, 1},
+    {"hw.byteorder", 6, 4, SYSCTL_I32, NULL, 1234},
+    {"hw.physmem", 6, 5, SYSCTL_I32, NULL, 0x7fffffff},
+    {"hw.usermem", 6, 6, SYSCTL_I32, NULL, 0x7fffffff},
+    {"hw.pagesize", 6, 7, SYSCTL_I32, NULL, DARWIN_PAGE},
+    {"hw.memsize", 6, 24, SYSCTL_I64, NULL, INT64_C(2) * 1024 * 1024 * 1024},
+    {"hw.availcpu", 6, 25, SYSCTL_I32, NULL, 1},
+    {"hw.activecpu", 0, 0, SYSCTL_I32, NULL, 1},
+    {"hw.physicalcpu", 0, 0, SYSCTL_I32, NULL, 1},
+    {"hw.physicalcpu_max", 0, 0, SYSCTL_I32, NULL, 1},
+    {"hw.logicalcpu", 0, 0, SYSCTL_I32, NULL, 1},
+    {"hw.logicalcpu_max", 0, 0, SYSCTL_I32, NULL, 1},
+    {"hw.tbfrequency", 0, 0, SYSCTL_I64, NULL, D10AP_TIMEBASE_HZ},
+    {"hw.pagesize32", 0, 0, SYSCTL_I32, NULL, DARWIN_PAGE},
+    {"hw.cachelinesize", 0, 0, SYSCTL_I64, NULL, 64},
+    {"hw.targettype", 0, 0, SYSCTL_STR, "D10", 0},
+    {"hw.target", 0, 0, SYSCTL_STR, "D10AP", 0},
+    {"hw.product", 0, 0, SYSCTL_STR, "iPhone9,1", 0},
+    {"hw.optional.floatingpoint", 0, 0, SYSCTL_I32, NULL, 1},
+    {"hw.optional.neon", 0, 0, SYSCTL_I32, NULL, 1},
+    {"hw.optional.arm64", 0, 0, SYSCTL_I32, NULL, 1},
+    {"hw.optional.armv8_crc32", 0, 0, SYSCTL_I32, NULL, 1},
+    {"hw.optional.armv8_1_atomics", 0, 0, SYSCTL_I32, NULL, 0},
+};
+
+static const struct sysctl_entry *sysctl_by_name(const char *name, size_t len) {
+    while (len && name[len - 1] == '\0') --len;
+    for (size_t i = 0; i < sizeof(sysctl_entries) / sizeof(sysctl_entries[0]); ++i) {
+        if (strlen(sysctl_entries[i].name) == len &&
+            !memcmp(sysctl_entries[i].name, name, len))
+            return &sysctl_entries[i];
+    }
+    return NULL;
+}
+
+static const struct sysctl_entry *sysctl_by_oid(const int *oid, unsigned count) {
+    const size_t total = sizeof(sysctl_entries) / sizeof(sysctl_entries[0]);
+    if (count == 1 && oid[0] >= SYSCTL_SYNTHETIC_BASE &&
+        (size_t)(oid[0] - SYSCTL_SYNTHETIC_BASE) < total)
+        return &sysctl_entries[oid[0] - SYSCTL_SYNTHETIC_BASE];
+    if (count == 2 && oid[0] != 0) {
+        for (size_t i = 0; i < total; ++i) {
+            if (sysctl_entries[i].oid0 == oid[0] && sysctl_entries[i].oid1 == oid[1])
+                return &sysctl_entries[i];
+        }
+    }
+    return NULL;
+}
+
+static unsigned sysctl_encode_oid(const struct sysctl_entry *entry, int out[2]) {
+    if (entry->oid0) {
+        out[0] = entry->oid0;
+        out[1] = entry->oid1;
+        return 2;
+    }
+    out[0] = SYSCTL_SYNTHETIC_BASE + (int)(entry - sysctl_entries);
+    return 1;
+}
+
+enum darwin_call_kind {
+    CALL_PLATFORM,
+    CALL_MACH,
+    CALL_BSD,
+};
+
+struct darwin_call {
+    enum darwin_call_kind kind;
+    int32_t num;
+    bool indirect;
+    uint64_t args[8];
+};
+
+static struct darwin_call decode_darwin_call(uint64_t x16, const uint64_t regs[8]) {
+    struct darwin_call call = {.kind = CALL_BSD};
+    if (x16 == UINT64_C(0x80000000)) {
+        call.kind = CALL_PLATFORM;
+        call.num = (int32_t)regs[3];
+        memcpy(call.args, regs, sizeof(call.args));
+        return call;
+    }
+    int32_t w16 = (int32_t)x16;
+    if (w16 == -3 || w16 == -4 || (int64_t)x16 < 0 ||
+        ((x16 >> 32) == 0 && w16 < 0)) {
+        call.kind = CALL_MACH;
+        call.num = w16;
+        memcpy(call.args, regs, sizeof(call.args));
+        return call;
+    }
+    if (x16 == 0) {
+        call.indirect = true;
+        call.num = (int32_t)regs[0];
+        for (unsigned i = 0; i < 7; ++i) call.args[i] = regs[i + 1];
+        call.args[7] = 0;
+        return call;
+    }
+    call.num = w16;
+    memcpy(call.args, regs, sizeof(call.args));
+    return call;
+}
+#endif
+
 #ifdef __aarch64__
 #include <asm/ptrace.h>
 #include <linux/audit.h>
@@ -466,13 +652,6 @@ static uint32_t allocate_port(struct port_space *ports) {
     return ports->next++;
 }
 
-// XNU 4570 osfmk/kern/cs_blobs.h and sys/codesign.h.
-enum {
-    CS_OPS_STATUS = 0,
-    CS_VALID = 0x00000001u,
-    CS_PLATFORM_BINARY = 0x04000000u,
-    CS_SIGNED = 0x20000000u,
-};
 
 static const char *exec_region_name(uintptr_t pc, size_t n,
                                     const struct image *dyld,
@@ -869,12 +1048,457 @@ static bool run_bounded_sequence(pid_t child, struct image dyld, struct user_pt_
     return true;
 }
 
+struct trap_counts {
+    unsigned task_self, reply_port, host_self, thread_self, port_dealloc;
+    unsigned abs_time, cont_time, timebase, platform_set, platform_get;
+    unsigned getpid, getppid, getuid, geteuid, getgid, getegid;
+    unsigned issetugid, thread_selfid, csops, sysctl, sysctl_miss, getentropy;
+    unsigned shared_region, reply_ports_issued, total;
+};
+
+static bool guest_copyin(pid_t child, const struct trace_options *opts,
+                         const struct image *dyld, uint64_t addr, void *buf, size_t len) {
+    if (!guest_range_ok(opts, dyld, addr, len, false)) return false;
+    struct iovec local = {buf, len}, remote = {(void *)(uintptr_t)addr, len};
+    return process_vm_readv(child, &local, 1, &remote, 1, 0) == (ssize_t)len;
+}
+
+static bool guest_copyout(pid_t child, const struct trace_options *opts,
+                          const struct image *dyld, uint64_t addr, const void *buf, size_t len) {
+    if (!guest_range_ok(opts, dyld, addr, len, true)) return false;
+    uint8_t verify[256];
+    struct iovec local = {(void *)buf, len}, remote = {(void *)(uintptr_t)addr, len};
+    if (process_vm_writev(child, &local, 1, &remote, 1, 0) != (ssize_t)len) return false;
+    if (len <= sizeof(verify)) {
+        struct iovec check = {verify, len};
+        if (process_vm_readv(child, &check, 1, &remote, 1, 0) != (ssize_t)len ||
+            memcmp(verify, buf, len))
+            return false;
+    }
+    return true;
+}
+
+static void reply_mach(pid_t child, struct user_pt_regs *r, uint64_t kr) {
+    r->regs[0] = kr;
+    write_regs(child, r);
+    struct user_pt_regs back = read_regs(child);
+    if (back.regs[0] != kr) fail("Mach trap writeback mismatch");
+    *r = back;
+}
+
+static void reply_bsd(pid_t child, struct user_pt_regs *r, int err, uint64_t v0, uint64_t v1) {
+    const uint64_t carry = UINT64_C(1) << 29;
+    if (err) {
+        r->regs[0] = (uint64_t)(unsigned)err;
+        r->regs[1] = 0;
+        r->pstate |= carry;
+    } else {
+        r->regs[0] = v0;
+        r->regs[1] = v1;
+        r->pstate &= ~carry;
+    }
+    write_regs(child, r);
+    struct user_pt_regs back = read_regs(child);
+    if (back.regs[0] != r->regs[0] || back.regs[1] != r->regs[1] ||
+        !!(back.pstate & carry) != !!err)
+        fail("BSD syscall writeback mismatch");
+    *r = back;
+}
+
+static int sysctl_write_bytes(pid_t child, const struct trace_options *opts,
+                              const struct image *dyld, uint64_t oldp, uint64_t oldlenp,
+                              const void *data, size_t size) {
+    if (!oldlenp) return oldp ? DARWIN_EFAULT : 0;
+    uint64_t cap = 0, out_size = size;
+    if (oldp && !guest_copyin(child, opts, dyld, oldlenp, &cap, sizeof(cap)))
+        return DARWIN_EFAULT;
+    if (!guest_copyout(child, opts, dyld, oldlenp, &out_size, sizeof(out_size)))
+        return DARWIN_EFAULT;
+    if (!oldp) return 0;
+    if (cap < size) return DARWIN_ENOMEM;
+    return guest_copyout(child, opts, dyld, oldp, data, size) ? 0 : DARWIN_EFAULT;
+}
+
+static int sysctl_reply_entry(pid_t child, const struct trace_options *opts,
+                              const struct image *dyld, const struct sysctl_entry *entry,
+                              uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
+    if (newp) return DARWIN_EPERM;
+    switch (entry->kind) {
+    case SYSCTL_STR:
+        return sysctl_write_bytes(child, opts, dyld, oldp, oldlenp,
+                                  entry->str_val, strlen(entry->str_val) + 1);
+    case SYSCTL_I32: {
+        int32_t v = (int32_t)entry->int_val;
+        return sysctl_write_bytes(child, opts, dyld, oldp, oldlenp, &v, sizeof(v));
+    }
+    case SYSCTL_I64: {
+        int64_t v = entry->int_val;
+        return sysctl_write_bytes(child, opts, dyld, oldp, oldlenp, &v, sizeof(v));
+    }
+    case SYSCTL_USRSTACK64: {
+        uint64_t v = opts->stack_high;
+        return sysctl_write_bytes(child, opts, dyld, oldp, oldlenp, &v, sizeof(v));
+    }
+    case SYSCTL_BOOTTIME: {
+        struct timespec now;
+        if (clock_gettime(CLOCK_REALTIME, &now)) return DARWIN_EIO;
+        struct { int64_t sec; int32_t usec; int32_t pad; } tv = {
+            .sec = (int64_t)now.tv_sec - 60,
+            .usec = (int32_t)(now.tv_nsec / 1000),
+            .pad = 0,
+        };
+        return sysctl_write_bytes(child, opts, dyld, oldp, oldlenp, &tv, sizeof(tv));
+    }
+    }
+    return DARWIN_ENOENT;
+}
+
+static uint64_t darwin_monotonic_ticks(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) sysfail("guest clock");
+    return (uint64_t)now.tv_sec * D10AP_TIMEBASE_HZ + (uint64_t)now.tv_nsec * 24 / 1000;
+}
+
+static void log_trap_action(unsigned count, const char *region, uint64_t off, const char *fmt,
+                            const char *detail) {
+    if (count <= 16)
+        printf("%s+%#" PRIx64 ": %s %s\n", region, off, fmt, detail);
+    else if (count == 17)
+        printf("%s+%#" PRIx64 ": %s (further repeats silenced)\n", region, off, fmt);
+}
+
+static void print_trap_summary(const struct trap_counts *c) {
+    printf("Allow-exec trap summary (dispatched=%u): task_self=%u reply_port=%u host_self=%u "
+           "thread_self=%u port_dealloc=%u abs_time=%u cont_time=%u timebase=%u platform=%u/%u "
+           "pid=%u/%u uid=%u/%u gid=%u/%u issetugid=%u thread_selfid=%u csops=%u "
+           "sysctl=%u (miss=%u) getentropy=%u shared_region=%u\n",
+           c->total, c->task_self, c->reply_port, c->host_self, c->thread_self, c->port_dealloc,
+           c->abs_time, c->cont_time, c->timebase, c->platform_set, c->platform_get,
+           c->getpid, c->getppid, c->getuid, c->geteuid, c->getgid, c->getegid,
+           c->issetugid, c->thread_selfid, c->csops, c->sysctl, c->sysctl_miss,
+           c->getentropy, c->shared_region);
+}
+
+static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
+                                     const struct trace_options *opts,
+                                     struct user_pt_regs *r, struct guest_thread *thread,
+                                     uint32_t reply_port, uint32_t *host_port,
+                                     struct port_space *ports, struct trap_counts *counts,
+                                     unsigned fixture_pid) {
+    uintptr_t trap_base = 0;
+    const char *region = exec_region_name(r->pc - 4, 4, dyld, opts->cache,
+                                          opts->system_main, opts->target, &trap_base);
+    if (!region) return false;
+    uint64_t off = (uint64_t)(r->pc - 4 - trap_base);
+    uint64_t orig_args[8];
+    for (unsigned i = 0; i < 8; ++i) orig_args[i] = r->regs[i];
+    struct darwin_call call = decode_darwin_call(r->regs[16], orig_args);
+    char detail[192] = {0};
+
+    if (call.kind == CALL_PLATFORM) {
+        if ((uint32_t)call.num == 2) {
+            if (call.args[0] & 7) fail("unaligned cthread base; no reply was written");
+            thread->tpidrro = call.args[0];
+            write_regs(child, r);
+            ++counts->platform_set;
+            snprintf(detail, sizeof(detail), "tpidrro=%#" PRIx64, thread->tpidrro);
+            log_trap_action(counts->platform_set, region, off, "set_cthread_self", detail);
+            return true;
+        }
+        if ((uint32_t)call.num == 3) {
+            r->regs[0] = thread->tpidrro;
+            write_regs(child, r);
+            struct user_pt_regs back = read_regs(child);
+            if (back.regs[0] != thread->tpidrro) fail("get_cthread_self writeback mismatch");
+            *r = back;
+            ++counts->platform_get;
+            snprintf(detail, sizeof(detail), "tpidrro=%#" PRIx64, thread->tpidrro);
+            log_trap_action(counts->platform_get, region, off, "get_cthread_self", detail);
+            return true;
+        }
+        return false;
+    }
+
+    if (call.kind == CALL_MACH) {
+        switch (call.num) {
+        case -3: {
+            uint64_t ticks = darwin_monotonic_ticks();
+            reply_mach(child, r, ticks);
+            ++counts->abs_time;
+            snprintf(detail, sizeof(detail), "ticks=%" PRIu64 " hz=%u", ticks, D10AP_TIMEBASE_HZ);
+            log_trap_action(counts->abs_time, region, off, "mach_absolute_time", detail);
+            return true;
+        }
+        case -4: {
+            uint64_t ticks = darwin_monotonic_ticks();
+            reply_mach(child, r, ticks);
+            ++counts->cont_time;
+            snprintf(detail, sizeof(detail), "ticks=%" PRIu64 " hz=%u", ticks, D10AP_TIMEBASE_HZ);
+            log_trap_action(counts->cont_time, region, off, "mach_continuous_time", detail);
+            return true;
+        }
+        case -18: {
+            uint32_t task = (uint32_t)call.args[0], name = (uint32_t)call.args[1];
+            if (task != TASK_PORT) return false;
+            if (name == thread->port && thread->send_refs) {
+                --thread->send_refs;
+                reply_mach(child, r, DARWIN_KERN_SUCCESS);
+                ++counts->port_dealloc;
+                snprintf(detail, sizeof(detail), "port=%u send_refs=%u kr=0", name, thread->send_refs);
+                log_trap_action(counts->port_dealloc, region, off, "mach_port_deallocate", detail);
+                return true;
+            }
+            if (!name || name == TASK_PORT || name == reply_port ||
+                (*host_port && name == *host_port) ||
+                (name > TASK_PORT && name < ports->next && name != thread->port)) {
+                reply_mach(child, r, DARWIN_KERN_SUCCESS);
+                ++counts->port_dealloc;
+                snprintf(detail, sizeof(detail), "port=%u kr=0", name);
+                log_trap_action(counts->port_dealloc, region, off, "mach_port_deallocate", detail);
+                return true;
+            }
+            return false;
+        }
+        case -26: {
+            if (counts->reply_ports_issued >= DARWIN_MAX_BOOTSTRAP_REPLY_PORTS)
+                fail("bootstrap reply port limit reached");
+            uint32_t p = allocate_port(ports);
+            ++counts->reply_ports_issued;
+            ++counts->reply_port;
+            reply_mach(child, r, p);
+            snprintf(detail, sizeof(detail), "port=%u", p);
+            log_trap_action(counts->reply_port, region, off, "mach_reply_port", detail);
+            return true;
+        }
+        case -27: {
+            if (!thread->send_refs) thread->port = allocate_port(ports);
+            if (thread->send_refs == UINT16_MAX) fail("thread send reference limit");
+            ++thread->send_refs;
+            ++counts->thread_self;
+            reply_mach(child, r, thread->port);
+            snprintf(detail, sizeof(detail), "port=%u send_refs=%u", thread->port, thread->send_refs);
+            log_trap_action(counts->thread_self, region, off, "thread_self_trap", detail);
+            return true;
+        }
+        case -28: {
+            ++counts->task_self;
+            reply_mach(child, r, TASK_PORT);
+            snprintf(detail, sizeof(detail), "port=%u", TASK_PORT);
+            log_trap_action(counts->task_self, region, off, "task_self_trap", detail);
+            return true;
+        }
+        case -29: {
+            if (!*host_port) *host_port = allocate_port(ports);
+            ++counts->host_self;
+            reply_mach(child, r, *host_port);
+            snprintf(detail, sizeof(detail), "port=%u", *host_port);
+            log_trap_action(counts->host_self, region, off, "host_self_trap", detail);
+            return true;
+        }
+        case -89: {
+            uint32_t info[2] = {D10AP_TIMEBASE_NUMER, D10AP_TIMEBASE_DENOM};
+            bool ok = guest_copyout(child, opts, dyld, call.args[0], info, sizeof(info));
+            uint64_t kr = ok ? DARWIN_KERN_SUCCESS : DARWIN_KERN_INVALID_ADDRESS;
+            reply_mach(child, r, kr);
+            ++counts->timebase;
+            snprintf(detail, sizeof(detail), "numer=%u denom=%u kr=%" PRIu64, info[0], info[1], kr);
+            log_trap_action(counts->timebase, region, off, "mach_timebase_info_trap", detail);
+            return true;
+        }
+        default:
+            return false;
+        }
+    }
+
+    switch (call.num) {
+    case 20:
+        ++counts->getpid;
+        reply_bsd(child, r, 0, fixture_pid, 0);
+        snprintf(detail, sizeof(detail), "pid=%u", fixture_pid);
+        log_trap_action(counts->getpid, region, off, "getpid", detail);
+        return true;
+    case 24:
+        ++counts->getuid;
+        reply_bsd(child, r, 0, 0, 0);
+        log_trap_action(counts->getuid, region, off, "getuid", "uid=0");
+        return true;
+    case 25:
+        ++counts->geteuid;
+        reply_bsd(child, r, 0, 0, 0);
+        log_trap_action(counts->geteuid, region, off, "geteuid", "euid=0");
+        return true;
+    case 39:
+        ++counts->getppid;
+        reply_bsd(child, r, 0, 1, 0);
+        log_trap_action(counts->getppid, region, off, "getppid", "ppid=1");
+        return true;
+    case 43:
+        ++counts->getegid;
+        reply_bsd(child, r, 0, 0, 0);
+        log_trap_action(counts->getegid, region, off, "getegid", "egid=0");
+        return true;
+    case 47:
+        ++counts->getgid;
+        reply_bsd(child, r, 0, 0, 0);
+        log_trap_action(counts->getgid, region, off, "getgid", "gid=0");
+        return true;
+    case 169: {
+        int32_t pid = (int32_t)call.args[0];
+        uint32_t ops = (uint32_t)call.args[1];
+        uint64_t dst = call.args[2], size = call.args[3];
+        if ((pid == 0 || pid == (int32_t)fixture_pid) && ops == CS_OPS_STATUS && size == 4) {
+            uint32_t flags = CS_VALID | CS_SIGNED | CS_PLATFORM_BINARY;
+            int err = guest_copyout(child, opts, dyld, dst, &flags, sizeof(flags))
+                          ? 0 : DARWIN_EFAULT;
+            reply_bsd(child, r, err, 0, 0);
+            ++counts->csops;
+            snprintf(detail, sizeof(detail), "CS_OPS_STATUS flags=%#x err=%d", flags, err);
+            log_trap_action(counts->csops, region, off, "csops", detail);
+            return true;
+        }
+        return false;
+    }
+    case 202: {
+        uint64_t name_ptr = call.args[0], namelen_u64 = call.args[1];
+        uint64_t oldp = call.args[2], oldlenp = call.args[3];
+        uint64_t newp = call.args[4], newlen = call.args[5];
+        int oid[SYSCTL_CTL_MAXNAME] = {0};
+        if (!namelen_u64 || namelen_u64 > SYSCTL_CTL_MAXNAME) {
+            reply_bsd(child, r, DARWIN_EINVAL, 0, 0);
+            ++counts->sysctl;
+            return true;
+        }
+        unsigned n = (unsigned)namelen_u64;
+        if (!guest_copyin(child, opts, dyld, name_ptr, oid, n * sizeof(int))) {
+            reply_bsd(child, r, DARWIN_EFAULT, 0, 0);
+            ++counts->sysctl;
+            return true;
+        }
+        int err = DARWIN_ENOENT;
+        if (n >= 2 && oid[0] == 0 && oid[1] == 3) {
+            char name[SYSCTL_MAX_NAME_LEN + 1] = {0};
+            if (!newlen) {
+                err = DARWIN_ENOENT;
+                ++counts->sysctl_miss;
+                snprintf(detail, sizeof(detail), "name2oid(\"\") ENOENT");
+            } else if (newlen > SYSCTL_MAX_NAME_LEN ||
+                       !guest_copyin(child, opts, dyld, newp, name, (size_t)newlen)) {
+                err = DARWIN_EFAULT;
+                snprintf(detail, sizeof(detail), "name2oid EFAULT");
+            } else {
+                const struct sysctl_entry *entry = sysctl_by_name(name, (size_t)newlen);
+                if (entry) {
+                    int out_oid[2] = {0, 0};
+                    unsigned on = sysctl_encode_oid(entry, out_oid);
+                    err = sysctl_write_bytes(child, opts, dyld, oldp, oldlenp,
+                                             out_oid, on * sizeof(int));
+                } else {
+                    ++counts->sysctl_miss;
+                }
+                snprintf(detail, sizeof(detail), "name2oid(\"%.*s\") err=%d",
+                         (int)newlen, name, err);
+            }
+        } else {
+            const struct sysctl_entry *entry = sysctl_by_oid(oid, n);
+            if (entry) {
+                err = sysctl_reply_entry(child, opts, dyld, entry, oldp, oldlenp, newp);
+                snprintf(detail, sizeof(detail), "oid=%d.%d (%s) err=%d",
+                         oid[0], n > 1 ? oid[1] : 0, entry->name, err);
+            } else {
+                ++counts->sysctl_miss;
+                snprintf(detail, sizeof(detail), "oid=%d.%d (n=%u) ENOENT",
+                         oid[0], n > 1 ? oid[1] : 0, n);
+            }
+        }
+        ++counts->sysctl;
+        reply_bsd(child, r, err, 0, 0);
+        log_trap_action(counts->sysctl, region, off, "sysctl", detail);
+        return true;
+    }
+    case 274: {
+        uint64_t name_ptr = call.args[0], namelen_u64 = call.args[1];
+        uint64_t oldp = call.args[2], oldlenp = call.args[3], newp = call.args[4];
+        char name[SYSCTL_MAX_NAME_LEN + 1] = {0};
+        if (!namelen_u64) {
+            ++counts->sysctl;
+            ++counts->sysctl_miss;
+            reply_bsd(child, r, DARWIN_ENOENT, 0, 0);
+            log_trap_action(counts->sysctl, region, off, "sysctlbyname", "\"\" ENOENT");
+            return true;
+        }
+        if (namelen_u64 > SYSCTL_MAX_NAME_LEN) {
+            reply_bsd(child, r, DARWIN_EINVAL, 0, 0);
+            ++counts->sysctl;
+            return true;
+        }
+        if (!guest_copyin(child, opts, dyld, name_ptr, name, (size_t)namelen_u64)) {
+            reply_bsd(child, r, DARWIN_EFAULT, 0, 0);
+            ++counts->sysctl;
+            return true;
+        }
+        const struct sysctl_entry *entry = sysctl_by_name(name, (size_t)namelen_u64);
+        int err = entry ? sysctl_reply_entry(child, opts, dyld, entry, oldp, oldlenp, newp)
+                        : DARWIN_ENOENT;
+        if (!entry) ++counts->sysctl_miss;
+        ++counts->sysctl;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "\"%.*s\" err=%d", (int)namelen_u64, name, err);
+        log_trap_action(counts->sysctl, region, off, "sysctlbyname", detail);
+        return true;
+    }
+    case 294: {
+        uint64_t dst = call.args[0], word = opts->cache_base;
+        int err = guest_copyout(child, opts, dyld, dst, &word, sizeof(word)) ? 0 : DARWIN_EFAULT;
+        reply_bsd(child, r, err, 0, 0);
+        ++counts->shared_region;
+        snprintf(detail, sizeof(detail), "base=%#" PRIx64 " err=%d", opts->cache_base, err);
+        log_trap_action(counts->shared_region, region, off, "shared_region_check_np", detail);
+        return true;
+    }
+    case 327:
+        ++counts->issetugid;
+        reply_bsd(child, r, 0, 0, 0);
+        log_trap_action(counts->issetugid, region, off, "issetugid", "sugid=0");
+        return true;
+    case 372:
+        ++counts->thread_selfid;
+        reply_bsd(child, r, 0, 1, 0);
+        log_trap_action(counts->thread_selfid, region, off, "thread_selfid", "tid=1");
+        return true;
+    case 500: {
+        uint64_t dst = call.args[0], len = call.args[1];
+        if (len > 256) {
+            reply_bsd(child, r, DARWIN_EINVAL, 0, 0);
+            ++counts->getentropy;
+            return true;
+        }
+        int err = 0;
+        if (len) {
+            uint8_t buf[256];
+            if (getrandom(buf, (size_t)len, 0) != (ssize_t)len)
+                err = DARWIN_EIO;
+            else if (!guest_copyout(child, opts, dyld, dst, buf, (size_t)len))
+                err = DARWIN_EFAULT;
+        }
+        reply_bsd(child, r, err, 0, 0);
+        ++counts->getentropy;
+        snprintf(detail, sizeof(detail), "len=%" PRIu64 " err=%d", len, err);
+        log_trap_action(counts->getentropy, region, off, "getentropy", detail);
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                                     struct user_pt_regs r, uint32_t reply_port, struct port_space *ports,
                                     const struct trace_options *opts) {
     bool queried_region = false;
     const unsigned fixture_pid = opts->target ? opts->target->fixture_pid : 2;
     unsigned stats = 0, writes = 0, clocks = 0, pid_queries = 0;
+    uint32_t host_port = 0;
+    struct trap_counts counts = {0};
     enum { STATUS, CREDENTIALS, REGION, NEXT } event = STATUS;
     const char *labels[] = {"Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth", "Eleventh", "Twelfth", "Thirteenth"};
     bool pending_step = false;
@@ -1008,7 +1632,8 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
         }
         if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGTRAP ||
             stop_info(child).si_code != TRAP_TRACE) {
-            printf("Emulated TPIDRRO_EL0 reads after set cthread: %u\n", reads);
+            if (!opts->allow_exec || counts.total < 16)
+                printf("Emulated TPIDRRO_EL0 reads after set cthread: %u\n", reads);
             const char *trap_label =
                 entered_main ? opts->target->label :
                 entered_cache ? "Cache" :
@@ -1244,6 +1869,15 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                         }
                     }
                 }
+                if (opts->allow_exec &&
+                    dispatch_allow_exec_trap(child, dyld, opts, &r, &thread, reply_port,
+                                             &host_port, ports, &counts, fixture_pid)) {
+                    ++counts.total;
+                    pending_step = true;
+                    continue;
+                }
+                if (opts->allow_exec && counts.total >= 16)
+                    printf("Emulated TPIDRRO_EL0 reads after set cthread: %u\n", reads);
                 describe_next_message(child, r, reply_port);
                 int32_t trap_num = (int32_t)r.regs[16];
                 const char *trap_kind =
@@ -1257,12 +1891,14 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                        trap_kind, (int64_t)r.regs[16], trap_num, (uint64_t)(r.pc - 4),
                        trap_region ? trap_region : "unknown",
                        (uint64_t)(trap_region ? (r.pc - 4 - trap_base) : 0));
+                if (opts->allow_exec) print_trap_summary(&counts);
             }
             puts("Stopped at the next guest event without a reply");
             return true;
         }
         r = read_regs(child);
     }
+    if (opts->allow_exec) print_trap_summary(&counts);
     fprintf(stderr, "Trace limit: steps=%u pc=%#" PRIx64 " lr=%#" PRIx64 "\n",
             budget, (uint64_t)r.pc, (uint64_t)r.regs[30]);
     return false;
