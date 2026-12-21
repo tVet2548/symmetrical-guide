@@ -12,7 +12,7 @@ import subprocess
 
 from relict_apple_manifest import fetch_system_digest
 from relict_apple_cms import inspect_cms
-from relict_system_volume import system_volume
+from relict_system_volume import VfsSocketServer, system_volume
 
 HERE = Path(__file__).parent
 inventory = runpy.run_path(str(HERE / "relict-firmware-preflight.py"))
@@ -89,23 +89,34 @@ def verify_and_map(dmg, probe, root=None, *, trace=False, selected_targets=None)
         names = [DYLD, *TARGETS.values(), CACHE, inventory["SYSTEM_VERSION"],
                  BUNDLE + "/Info.plist", BUNDLE + "/_CodeSignature/CodeResources"]
         names.extend(f"System/Library/LaunchDaemons/{label}.plist" for label in inventory["JOBS"])
-        with system_volume(dmg, digest) as (copy_file, get_metadata):
+        with system_volume(dmg, digest, include_vfs=trace) as opened:
+            if trace:
+                copy_file, get_metadata, vfs_backend = opened
+            else:
+                copy_file, get_metadata = opened
+                vfs_backend = None
             files = {name: snapshot(stack, copy_file, name) for name in names}
             metadata_fd = snapshot_bytes(stack, "cache-metadata", get_metadata()) if trace else None
-        if probe is None:
-            return check_images(files, audit=True, root=root)
-        check_images(files)
-        chosen = selected_targets or (("launchd",) if trace else tuple(TARGETS))
-        for option in chosen:
-            name = TARGETS[option]
+            if probe is None:
+                return check_images(files, audit=True, root=root)
+            check_images(files)
+            chosen = selected_targets or (("launchd",) if trace else tuple(TARGETS))
             if trace:
-                fds = (files[DYLD], files[name], files[CACHE], metadata_fd)
-                subprocess.run([probe, "--sealed", "--trace-" + option, *map(str, fds)],
-                               pass_fds=fds, check=True, timeout=420)
+                vfs_server = VfsSocketServer(vfs_backend)
+                stack.callback(vfs_server.close)
+                for option in chosen:
+                    name = TARGETS[option]
+                    fds = (files[DYLD], files[name], files[CACHE], metadata_fd)
+                    vfs_fd = vfs_server.client_fd
+                    subprocess.run([probe, "--sealed", "--trace-" + option, *map(str, fds),
+                                    "--vfs-fd", str(vfs_fd)],
+                                   pass_fds=(*fds, vfs_fd), check=True, timeout=420)
             else:
-                fds = (files[DYLD], files[name], files[CACHE])
-                subprocess.run([probe, "--sealed", "--map-" + option, *map(str, fds)],
-                               pass_fds=fds, check=True, timeout=60)
+                for option in chosen:
+                    name = TARGETS[option]
+                    fds = (files[DYLD], files[name], files[CACHE])
+                    subprocess.run([probe, "--sealed", "--map-" + option, *map(str, fds)],
+                                   pass_fds=fds, check=True, timeout=60)
     if trace:
         print("System provenance, page hashes and sealed trace run verified.")
     else:

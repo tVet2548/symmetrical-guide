@@ -16,6 +16,7 @@
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -420,6 +421,7 @@ static const struct system_target targets[] = {
 };
 
 struct guest_vm_arena;
+struct guest_vfs;
 
 struct trace_options {
     const struct cache_record *records;
@@ -428,6 +430,7 @@ struct trace_options {
     uint64_t cache_base, cache_end;
     const struct image *cache, *system_main;
     struct guest_vm_arena *vm;
+    struct guest_vfs *vfs;
     const struct system_target *target;
 };
 
@@ -476,10 +479,67 @@ enum {
     DARWIN_EPERM = 1,
     DARWIN_ENOENT = 2,
     DARWIN_EIO = 5,
+    DARWIN_EBADF = 9,
     DARWIN_ENOMEM = 12,
     DARWIN_EACCES = 13,
     DARWIN_EFAULT = 14,
+    DARWIN_EEXIST = 17,
+    DARWIN_ENOTDIR = 20,
+    DARWIN_EISDIR = 21,
     DARWIN_EINVAL = 22,
+    DARWIN_EMFILE = 24,
+    DARWIN_ESPIPE = 29,
+    DARWIN_EROFS = 30,
+    DARWIN_ENOTSUP = 45,
+    DARWIN_ELOOP = 62,
+    DARWIN_ENAMETOOLONG = 63,
+    DARWIN_ENOSYS = 78,
+    DARWIN_O_ACCMODE = 0x0003,
+    DARWIN_O_RDONLY = 0x0000,
+    DARWIN_O_WRONLY = 0x0001,
+    DARWIN_O_RDWR = 0x0002,
+    DARWIN_O_NONBLOCK = 0x0004,
+    DARWIN_O_APPEND = 0x0008,
+    DARWIN_O_NOFOLLOW = 0x0100,
+    DARWIN_O_CREAT = 0x0200,
+    DARWIN_O_TRUNC = 0x0400,
+    DARWIN_O_EXCL = 0x0800,
+    DARWIN_O_DIRECTORY = 0x100000,
+    DARWIN_O_CLOEXEC = 0x1000000,
+    DARWIN_AT_FDCWD = -2,
+    DARWIN_AT_EACCESS = 0x0010,
+    DARWIN_AT_SYMLINK_NOFOLLOW = 0x0020,
+    DARWIN_F_DUPFD = 0,
+    DARWIN_F_GETFD = 1,
+    DARWIN_F_SETFD = 2,
+    DARWIN_F_GETFL = 3,
+    DARWIN_F_SETFL = 4,
+    DARWIN_F_GETPATH = 50,
+    DARWIN_F_DUPFD_CLOEXEC = 67,
+    DARWIN_FD_CLOEXEC = 1,
+    DARWIN_DT_UNKNOWN = 0,
+    DARWIN_DT_FIFO = 1,
+    DARWIN_DT_CHR = 2,
+    DARWIN_DT_DIR = 4,
+    DARWIN_DT_BLK = 6,
+    DARWIN_DT_REG = 8,
+    DARWIN_DT_LNK = 10,
+    DARWIN_DT_SOCK = 12,
+    DARWIN_VFS_PROTO_VERSION = 1,
+    DARWIN_VFS_OP_LSTAT = 1,
+    DARWIN_VFS_OP_READLINK = 2,
+    DARWIN_VFS_OP_READ_AT = 3,
+    DARWIN_VFS_OP_READDIR = 4,
+    DARWIN_VFS_MAX_PATH = 1023,
+    DARWIN_VFS_MAX_READ = 65536,
+    DARWIN_VFS_MAX_SYMLINKS = 16,
+    DARWIN_VFS_FD_BASE = 10,
+    DARWIN_VFS_FD_MAX = 64,
+    DARWIN_ATTR_BIT_MAP_COUNT = 5,
+    DARWIN_FSOPT_NOFOLLOW = 0x1,
+    DARWIN_ATTR_CMN_NAME = 0x00000001u,
+    DARWIN_ATTR_CMN_OBJTYPE = 0x00000008u,
+    DARWIN_ATTR_CMN_OBJID = 0x00000020u,
     DARWIN_KERN_SUCCESS = 0,
     DARWIN_KERN_INVALID_ADDRESS = 1,
     DARWIN_KERN_PROTECTION_FAILURE = 2,
@@ -996,6 +1056,740 @@ static int guest_bsdthread_register_apply(struct guest_pthread_state *st,
     *st = next;
     return 0;
 }
+
+static unsigned guest_effective_pid(const struct trace_options *opts) {
+    if (opts && opts->allow_exec && opts->target &&
+        !strcmp(opts->target->option, "launchd"))
+        return 1u;
+    return (opts && opts->target) ? opts->target->fixture_pid : 2u;
+}
+
+static unsigned guest_effective_ppid(unsigned guest_pid) {
+    return guest_pid == 1u ? 0u : 1u;
+}
+
+// Read-only Darwin VFS core (host-testable via guest_vfs_ops).
+struct guest_vfs_dir_item {
+    uint64_t ino;
+    uint8_t d_type;
+    char name[256];
+};
+
+struct guest_vfs_ops {
+    int (*lstat)(void *ctx, const char *path, uint8_t out_stat[STAT_BYTES]);
+    int (*readlink)(void *ctx, const char *path, char out[DARWIN_VFS_MAX_PATH + 1], size_t *out_len);
+    int (*read_at)(void *ctx, const char *path, uint64_t offset, uint8_t *buf, size_t req, size_t *out_len);
+    int (*readdir)(void *ctx, const char *path, uint32_t start_idx,
+                   struct guest_vfs_dir_item *items, uint32_t max_items, uint32_t *out_count);
+};
+
+enum guest_fd_kind {
+    GFD_NONE = 0,
+    GFD_REG,
+    GFD_DIR,
+    GFD_DEV_NULL,
+    GFD_DEV_ZERO,
+    GFD_DEV_RANDOM,
+    GFD_DEV_CONSOLE,
+};
+
+struct guest_fd {
+    bool in_use;
+    enum guest_fd_kind kind;
+    char path[DARWIN_VFS_MAX_PATH + 1];
+    int open_flags;
+    int fd_flags;
+    int64_t offset;
+    uint64_t size;
+    uint32_t dir_index;
+    uint8_t stat[STAT_BYTES];
+};
+
+struct guest_vfs {
+    const struct guest_vfs_ops *ops;
+    void *ctx;
+    int sock_fd;
+    char cwd[DARWIN_VFS_MAX_PATH + 1];
+    struct guest_fd fds[DARWIN_VFS_FD_MAX];
+};
+
+static uint16_t vfs_u16(const uint8_t *p) {
+    uint16_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+static uint32_t vfs_u32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+static uint64_t vfs_u64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+static void vfs_put_u16(uint8_t *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
+static void vfs_put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
+static void vfs_put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
+
+static void guest_vfs_init(struct guest_vfs *vfs, const struct guest_vfs_ops *ops, void *ctx) {
+    memset(vfs, 0, sizeof(*vfs));
+    vfs->ops = ops;
+    vfs->ctx = ctx;
+    vfs->sock_fd = -1;
+    vfs->cwd[0] = '/';
+    vfs->cwd[1] = '\0';
+}
+
+struct synth_vfs_entry {
+    const char *path;
+    uint16_t mode;
+    uint16_t links;
+    uint64_t ino;
+    int32_t rdev;
+    const char *link_target;
+};
+
+static const struct synth_vfs_entry g_synth_entries[] = {
+    {"/",                         0040755, 2, 0x7ffff001ULL, 0,          NULL},
+    {"/dev",                      0040755, 2, 0x7ffff002ULL, 0,          NULL},
+    {"/dev/null",                 0020666, 1, 0x7ffff003ULL, 0x03000002, NULL},
+    {"/dev/zero",                 0020666, 1, 0x7ffff004ULL, 0x03000003, NULL},
+    {"/dev/random",               0020666, 1, 0x7ffff005ULL, 0x0e000000, NULL},
+    {"/dev/urandom",              0020666, 1, 0x7ffff006ULL, 0x0e000001, NULL},
+    {"/dev/console",              0020600, 1, 0x7ffff007ULL, 0x00000000, NULL},
+    {"/var",                      0120755, 1, 0x7ffff008ULL, 0,          "/private/var"},
+    {"/tmp",                      0120755, 1, 0x7ffff009ULL, 0,          "/private/var/tmp"},
+    {"/private",                  0040755, 2, 0x7ffff00aULL, 0,          NULL},
+    {"/private/var",              0040755, 2, 0x7ffff00bULL, 0,          NULL},
+    {"/private/var/run",          0040755, 2, 0x7ffff00cULL, 0,          NULL},
+    {"/private/var/tmp",          0041777, 2, 0x7ffff00dULL, 0,          NULL},
+    {"/private/var/log",          0040755, 2, 0x7ffff00eULL, 0,          NULL},
+    {"/private/var/db",           0040755, 2, 0x7ffff00fULL, 0,          NULL},
+    {"/private/var/mobile",       0040755, 2, 0x7ffff010ULL, 0,          NULL},
+    {"/private/var/containers",   0040755, 2, 0x7ffff011ULL, 0,          NULL},
+};
+
+static const struct synth_vfs_entry *guest_vfs_find_synth(const char *path) {
+    for (size_t i = 0; i < sizeof(g_synth_entries) / sizeof(g_synth_entries[0]); ++i) {
+        if (!strcmp(g_synth_entries[i].path, path))
+            return &g_synth_entries[i];
+    }
+    return NULL;
+}
+
+static void guest_vfs_pack_synth_stat(const struct synth_vfs_entry *e, uint8_t out[STAT_BYTES]) {
+    memset(out, 0, STAT_BYTES);
+    uint32_t dev = (e->mode & 0170000) == 0020000 ? 2u : 1u;
+    uint64_t size = e->link_target ? strlen(e->link_target) : 0;
+    uint32_t blksize = 4096u;
+    vfs_put_u32(out + 0, dev);
+    vfs_put_u16(out + 4, e->mode);
+    vfs_put_u16(out + 6, e->links);
+    vfs_put_u64(out + 8, e->ino);
+    vfs_put_u32(out + 16, 0); // uid root
+    vfs_put_u32(out + 20, 0); // gid wheel
+    vfs_put_u32(out + 24, (uint32_t)e->rdev);
+    vfs_put_u64(out + 96, size);
+    vfs_put_u32(out + 112, blksize);
+}
+
+static int guest_vfs_lstat_raw(const struct guest_vfs *vfs, const char *path,
+                               uint8_t out_stat[STAT_BYTES]) {
+    if (!strcmp(path, "/dev/dtracehelper")) return DARWIN_ENOENT;
+    if (vfs && vfs->ops && vfs->ops->lstat) {
+        int err = vfs->ops->lstat(vfs->ctx, path, out_stat);
+        if (err != DARWIN_ENOENT) return err;
+    }
+    const struct synth_vfs_entry *s = guest_vfs_find_synth(path);
+    if (s) {
+        guest_vfs_pack_synth_stat(s, out_stat);
+        return 0;
+    }
+    return DARWIN_ENOENT;
+}
+
+static int guest_vfs_readlink_raw(const struct guest_vfs *vfs, const char *path,
+                                  char out[DARWIN_VFS_MAX_PATH + 1], size_t *out_len) {
+    if (!strcmp(path, "/dev/dtracehelper")) return DARWIN_ENOENT;
+    if (vfs && vfs->ops && vfs->ops->readlink) {
+        int err = vfs->ops->readlink(vfs->ctx, path, out, out_len);
+        if (err != DARWIN_ENOENT) return err;
+    }
+    const struct synth_vfs_entry *s = guest_vfs_find_synth(path);
+    if (s) {
+        if (!s->link_target) return DARWIN_EINVAL;
+        size_t n = strlen(s->link_target);
+        if (n > DARWIN_VFS_MAX_PATH) return DARWIN_ENAMETOOLONG;
+        memcpy(out, s->link_target, n);
+        out[n] = '\0';
+        *out_len = n;
+        return 0;
+    }
+    return DARWIN_ENOENT;
+}
+
+static bool guest_vfs_pop_component(char path[DARWIN_VFS_MAX_PATH + 1]) {
+    size_t n = strlen(path);
+    if (n <= 1) {
+        path[0] = '/';
+        path[1] = '\0';
+        return true;
+    }
+    while (n > 1 && path[n - 1] != '/') --n;
+    if (n > 1) --n;
+    path[n] = '\0';
+    return true;
+}
+
+static bool guest_vfs_push_component(char path[DARWIN_VFS_MAX_PATH + 1],
+                                     const char *comp, size_t clen) {
+    size_t cur = strlen(path);
+    bool need_slash = !(cur == 1 && path[0] == '/');
+    size_t add = (need_slash ? 1u : 0u) + clen;
+    if (cur > DARWIN_VFS_MAX_PATH || add > DARWIN_VFS_MAX_PATH - cur)
+        return false;
+    if (need_slash) path[cur++] = '/';
+    memcpy(path + cur, comp, clen);
+    path[cur + clen] = '\0';
+    return true;
+}
+
+static int guest_vfs_resolve(const struct guest_vfs *vfs, const char *in_path,
+                             bool follow_last, char out_path[DARWIN_VFS_MAX_PATH + 1],
+                             uint8_t out_stat[STAT_BYTES]) {
+    if (!vfs || !in_path) return DARWIN_EFAULT;
+    if (!in_path[0]) return DARWIN_ENOENT;
+    size_t in_len = strnlen(in_path, DARWIN_VFS_MAX_PATH + 1);
+    if (in_len > DARWIN_VFS_MAX_PATH) return DARWIN_ENAMETOOLONG;
+    if (memchr(in_path, '\\', in_len)) return DARWIN_EINVAL;
+
+    char work[DARWIN_VFS_MAX_PATH + 1];
+    char resolved[DARWIN_VFS_MAX_PATH + 1];
+    if (in_path[0] == '/') {
+        memcpy(work, in_path, in_len + 1);
+    } else {
+        size_t clen = strlen(vfs->cwd);
+        bool need_slash = !(clen == 1 && vfs->cwd[0] == '/');
+        if (clen + (need_slash ? 1u : 0u) + in_len > DARWIN_VFS_MAX_PATH)
+            return DARWIN_ENAMETOOLONG;
+        memcpy(work, vfs->cwd, clen);
+        size_t pos = clen;
+        if (need_slash) work[pos++] = '/';
+        memcpy(work + pos, in_path, in_len + 1);
+    }
+    resolved[0] = '/';
+    resolved[1] = '\0';
+
+    unsigned symlinks = 0;
+    const char *cursor = work;
+    for (;;) {
+        while (*cursor == '/') ++cursor;
+        if (!*cursor) {
+            int err = guest_vfs_lstat_raw(vfs, resolved, out_stat);
+            if (err) return err;
+            memcpy(out_path, resolved, strlen(resolved) + 1);
+            return 0;
+        }
+        const char *seg = cursor;
+        while (*cursor && *cursor != '/') ++cursor;
+        size_t slen = (size_t)(cursor - seg);
+        const char *rest = cursor;
+        while (*rest == '/') ++rest;
+        bool is_last = (*rest == '\0');
+        bool trailing_slash = (*cursor == '/');
+
+        if (slen == 1 && seg[0] == '.') {
+            if (is_last) {
+                int err = guest_vfs_lstat_raw(vfs, resolved, out_stat);
+                if (err) return err;
+                if ((vfs_u16(out_stat + 4) & 0170000) != 0040000)
+                    return DARWIN_ENOTDIR;
+                memcpy(out_path, resolved, strlen(resolved) + 1);
+                return 0;
+            }
+            continue;
+        }
+        if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+            guest_vfs_pop_component(resolved);
+            if (is_last) {
+                int err = guest_vfs_lstat_raw(vfs, resolved, out_stat);
+                if (err) return err;
+                memcpy(out_path, resolved, strlen(resolved) + 1);
+                return 0;
+            }
+            continue;
+        }
+
+        char candidate[DARWIN_VFS_MAX_PATH + 1];
+        memcpy(candidate, resolved, strlen(resolved) + 1);
+        if (!guest_vfs_push_component(candidate, seg, slen))
+            return DARWIN_ENAMETOOLONG;
+        uint8_t st[STAT_BYTES];
+        int err = guest_vfs_lstat_raw(vfs, candidate, st);
+        if (err) return err;
+        uint16_t mode = vfs_u16(st + 4);
+        uint16_t ftype = mode & 0170000;
+
+        if (ftype == 0120000 && (!is_last || follow_last || trailing_slash)) {
+            if (++symlinks > DARWIN_VFS_MAX_SYMLINKS) return DARWIN_ELOOP;
+            char target[DARWIN_VFS_MAX_PATH + 1];
+            size_t tlen = 0;
+            err = guest_vfs_readlink_raw(vfs, candidate, target, &tlen);
+            if (err) return err;
+            if (memchr(target, '\\', tlen) || !tlen) return DARWIN_EINVAL;
+            size_t rlen = strlen(rest);
+            char next_work[DARWIN_VFS_MAX_PATH + 1];
+            if (tlen + (rlen ? 1u + rlen : 0u) > DARWIN_VFS_MAX_PATH)
+                return DARWIN_ENAMETOOLONG;
+            memcpy(next_work, target, tlen);
+            if (rlen) {
+                next_work[tlen] = '/';
+                memcpy(next_work + tlen + 1, rest, rlen + 1);
+            } else {
+                next_work[tlen] = '\0';
+            }
+            memcpy(work, next_work, strlen(next_work) + 1);
+            cursor = work;
+            if (target[0] == '/') {
+                resolved[0] = '/';
+                resolved[1] = '\0';
+            }
+            continue;
+        }
+        if (is_last) {
+            if (trailing_slash && ftype != 0040000) return DARWIN_ENOTDIR;
+            memcpy(out_path, candidate, strlen(candidate) + 1);
+            memcpy(out_stat, st, STAT_BYTES);
+            return 0;
+        }
+        if (ftype != 0040000) return DARWIN_ENOTDIR;
+        memcpy(resolved, candidate, strlen(candidate) + 1);
+    }
+}
+
+static struct guest_fd *guest_vfs_get_fd(struct guest_vfs *vfs, int fd) {
+    if (!vfs || fd < DARWIN_VFS_FD_BASE || fd >= DARWIN_VFS_FD_BASE + DARWIN_VFS_FD_MAX)
+        return NULL;
+    struct guest_fd *g = &vfs->fds[fd - DARWIN_VFS_FD_BASE];
+    return g->in_use ? g : NULL;
+}
+
+static int guest_vfs_alloc_fd(struct guest_vfs *vfs, int min_fd) {
+    int start = min_fd < DARWIN_VFS_FD_BASE ? DARWIN_VFS_FD_BASE : min_fd;
+    for (int fd = start; fd < DARWIN_VFS_FD_BASE + DARWIN_VFS_FD_MAX; ++fd) {
+        if (!vfs->fds[fd - DARWIN_VFS_FD_BASE].in_use) return fd;
+    }
+    return -1;
+}
+
+static enum guest_fd_kind guest_vfs_dev_kind(const char *path) {
+    if (!strcmp(path, "/dev/null")) return GFD_DEV_NULL;
+    if (!strcmp(path, "/dev/zero")) return GFD_DEV_ZERO;
+    if (!strcmp(path, "/dev/random") || !strcmp(path, "/dev/urandom")) return GFD_DEV_RANDOM;
+    if (!strcmp(path, "/dev/console")) return GFD_DEV_CONSOLE;
+    return GFD_NONE;
+}
+
+static int guest_vfs_join_at(struct guest_vfs *vfs, int dirfd,
+                             char path[DARWIN_VFS_MAX_PATH + 1]) {
+    if (dirfd == DARWIN_AT_FDCWD || path[0] == '/') return 0;
+    struct guest_fd *dg = guest_vfs_get_fd(vfs, dirfd);
+    if (!dg) return DARWIN_EBADF;
+    if (dg->kind != GFD_DIR) return DARWIN_ENOTDIR;
+    char joined[DARWIN_VFS_MAX_PATH + 1];
+    size_t dl = strlen(dg->path), pl = strlen(path);
+    bool need_slash = !(dl == 1 && dg->path[0] == '/');
+    if (dl + (need_slash ? 1u : 0u) + pl > DARWIN_VFS_MAX_PATH)
+        return DARWIN_ENAMETOOLONG;
+    memcpy(joined, dg->path, dl);
+    size_t pos = dl;
+    if (need_slash) joined[pos++] = '/';
+    memcpy(joined + pos, path, pl + 1);
+    memcpy(path, joined, pos + pl + 1);
+    return 0;
+}
+
+static int guest_vfs_open(struct guest_vfs *vfs, const char *path, int oflags, int *out_fd) {
+    if (!vfs || !path || !out_fd) return DARWIN_EINVAL;
+    bool nofollow = (oflags & DARWIN_O_NOFOLLOW) != 0;
+    int acc = oflags & DARWIN_O_ACCMODE;
+    bool want_write = (acc == DARWIN_O_WRONLY || acc == DARWIN_O_RDWR ||
+                       (oflags & DARWIN_O_TRUNC) != 0);
+    bool want_creat = (oflags & DARWIN_O_CREAT) != 0;
+    bool want_excl = (oflags & DARWIN_O_EXCL) != 0;
+
+    char resolved[DARWIN_VFS_MAX_PATH + 1];
+    uint8_t st[STAT_BYTES];
+    int err = guest_vfs_resolve(vfs, path, !nofollow, resolved, st);
+    if (err) {
+        if (err == DARWIN_ENOENT && (want_creat || want_write)) return DARWIN_EROFS;
+        return err;
+    }
+    if (want_creat && want_excl) return DARWIN_EEXIST;
+
+    uint16_t ftype = vfs_u16(st + 4) & 0170000;
+    if (nofollow && ftype == 0120000) return DARWIN_ELOOP;
+    if ((oflags & DARWIN_O_DIRECTORY) && ftype != 0040000) return DARWIN_ENOTDIR;
+    if (ftype == 0040000 && want_write) return DARWIN_EISDIR;
+
+    enum guest_fd_kind kind = GFD_NONE;
+    if (ftype == 0020000) {
+        kind = guest_vfs_dev_kind(resolved);
+        if (kind == GFD_NONE) return DARWIN_ENOENT;
+        if (kind == GFD_DEV_RANDOM && want_write) return DARWIN_EROFS;
+    } else if (ftype == 0040000) {
+        kind = GFD_DIR;
+    } else if (ftype == 0100000) {
+        if (want_write) return DARWIN_EROFS;
+        kind = GFD_REG;
+    } else {
+        return DARWIN_EACCES;
+    }
+
+    int fd = guest_vfs_alloc_fd(vfs, DARWIN_VFS_FD_BASE);
+    if (fd < 0) return DARWIN_EMFILE;
+    struct guest_fd *g = &vfs->fds[fd - DARWIN_VFS_FD_BASE];
+    memset(g, 0, sizeof(*g));
+    g->in_use = true;
+    g->kind = kind;
+    memcpy(g->path, resolved, strlen(resolved) + 1);
+    g->open_flags = oflags & (DARWIN_O_ACCMODE | DARWIN_O_NONBLOCK | DARWIN_O_APPEND);
+    g->fd_flags = (oflags & DARWIN_O_CLOEXEC) ? DARWIN_FD_CLOEXEC : 0;
+    g->size = vfs_u64(st + 96);
+    memcpy(g->stat, st, STAT_BYTES);
+    *out_fd = fd;
+    return 0;
+}
+
+static int guest_vfs_close(struct guest_vfs *vfs, int fd) {
+    struct guest_fd *g = guest_vfs_get_fd(vfs, fd);
+    if (!g) return DARWIN_EBADF;
+    memset(g, 0, sizeof(*g));
+    return 0;
+}
+
+static int guest_vfs_pread(struct guest_vfs *vfs, struct guest_fd *g,
+                           int64_t offset, uint8_t *buf, size_t req, size_t *out_len) {
+    *out_len = 0;
+    if (!g) return DARWIN_EBADF;
+    if (offset < 0) return DARWIN_EINVAL;
+    if (req > DARWIN_VFS_MAX_READ) req = DARWIN_VFS_MAX_READ;
+    if (g->kind == GFD_DIR) return DARWIN_EISDIR;
+    if (g->kind == GFD_DEV_NULL || g->kind == GFD_DEV_CONSOLE) return 0;
+    if (g->kind == GFD_DEV_ZERO) {
+        memset(buf, 0, req);
+        *out_len = req;
+        return 0;
+    }
+    if (g->kind == GFD_DEV_RANDOM) {
+        if (!req) return 0;
+        ssize_t n = getrandom(buf, req, 0);
+        if (n < 0) return DARWIN_EIO;
+        *out_len = (size_t)n;
+        return 0;
+    }
+    if (g->kind != GFD_REG) return DARWIN_EINVAL;
+    if ((uint64_t)offset >= g->size || !req) return 0;
+    if (!vfs->ops || !vfs->ops->read_at) return DARWIN_EIO;
+    return vfs->ops->read_at(vfs->ctx, g->path, (uint64_t)offset, buf, req, out_len);
+}
+
+static int guest_vfs_lseek(struct guest_fd *g, int64_t off, int whence, int64_t *out_pos) {
+    if (!g) return DARWIN_EBADF;
+    if (g->kind != GFD_REG && g->kind != GFD_DIR) return DARWIN_ESPIPE;
+    int64_t base = 0;
+    if (whence == 0) base = 0;
+    else if (whence == 1) base = g->offset;
+    else if (whence == 2) base = (g->kind == GFD_REG) ? (int64_t)g->size : 0;
+    else return DARWIN_EINVAL;
+    if ((off > 0 && base > INT64_MAX - off) || (off < 0 && base < -off))
+        return DARWIN_EINVAL;
+    int64_t next = base + off;
+    if (next < 0) return DARWIN_EINVAL;
+    g->offset = next;
+    *out_pos = next;
+    return 0;
+}
+
+static int guest_vfs_fcntl(struct guest_vfs *vfs, int fd, int cmd, uint64_t arg,
+                           uint64_t *out_val, char out_path[DARWIN_VFS_MAX_PATH + 1], bool *is_path) {
+    *out_val = 0;
+    *is_path = false;
+    struct guest_fd *g = guest_vfs_get_fd(vfs, fd);
+    if (!g) {
+        if (fd >= 0 && fd <= 2) {
+            if (cmd == DARWIN_F_GETFD) { *out_val = 0; return 0; }
+            if (cmd == DARWIN_F_SETFD) { return 0; }
+            if (cmd == DARWIN_F_GETFL) { *out_val = DARWIN_O_RDWR; return 0; }
+            if (cmd == DARWIN_F_SETFL) { return 0; }
+            if (cmd == DARWIN_F_GETPATH) {
+                memcpy(out_path, "/dev/console", 13);
+                *is_path = true;
+                return 0;
+            }
+        }
+        return DARWIN_EBADF;
+    }
+    switch (cmd) {
+    case DARWIN_F_DUPFD:
+    case DARWIN_F_DUPFD_CLOEXEC: {
+        int new_fd = guest_vfs_alloc_fd(vfs, (int)(int32_t)arg);
+        if (new_fd < 0) return DARWIN_EMFILE;
+        vfs->fds[new_fd - DARWIN_VFS_FD_BASE] = *g;
+        vfs->fds[new_fd - DARWIN_VFS_FD_BASE].fd_flags =
+            (cmd == DARWIN_F_DUPFD_CLOEXEC) ? DARWIN_FD_CLOEXEC : 0;
+        *out_val = (uint64_t)new_fd;
+        return 0;
+    }
+    case DARWIN_F_GETFD:
+        *out_val = (uint64_t)g->fd_flags;
+        return 0;
+    case DARWIN_F_SETFD:
+        g->fd_flags = (int)(arg & DARWIN_FD_CLOEXEC);
+        return 0;
+    case DARWIN_F_GETFL:
+        *out_val = (uint64_t)g->open_flags;
+        return 0;
+    case DARWIN_F_SETFL:
+        g->open_flags = (g->open_flags & DARWIN_O_ACCMODE) |
+                        ((int)arg & (DARWIN_O_NONBLOCK | DARWIN_O_APPEND));
+        return 0;
+    case DARWIN_F_GETPATH:
+        memcpy(out_path, g->path, strlen(g->path) + 1);
+        *is_path = true;
+        return 0;
+    default:
+        return DARWIN_EINVAL;
+    }
+}
+
+static size_t guest_vfs_pack_dirent(uint8_t *dst, size_t cap, uint64_t ino,
+                                    uint64_t seekoff, uint8_t d_type, const char *name) {
+    size_t nlen = strlen(name);
+    if (nlen > 255) return 0;
+    size_t reclen = (21u + nlen + 1u + 7u) & ~(size_t)7u;
+    if (reclen > cap) return 0;
+    memset(dst, 0, reclen);
+    vfs_put_u64(dst + 0, ino);
+    vfs_put_u64(dst + 8, seekoff);
+    vfs_put_u16(dst + 16, (uint16_t)reclen);
+    vfs_put_u16(dst + 18, (uint16_t)nlen);
+    dst[20] = d_type;
+    memcpy(dst + 21, name, nlen);
+    return reclen;
+}
+
+static int guest_vfs_getdirentries64(struct guest_vfs *vfs, struct guest_fd *g,
+                                     uint8_t *buf, size_t cap, size_t *out_bytes,
+                                     uint64_t *out_base) {
+    *out_bytes = 0;
+    if (!g) return DARWIN_EBADF;
+    if (g->kind != GFD_DIR) return DARWIN_ENOTDIR;
+    *out_base = g->dir_index;
+    size_t pos = 0;
+    uint32_t idx = g->dir_index;
+
+    while (idx < 2 && pos < cap) {
+        const char *dot = (idx == 0) ? "." : "..";
+        size_t w = guest_vfs_pack_dirent(buf + pos, cap - pos, vfs_u64(g->stat + 8),
+                                         idx + 1, DARWIN_DT_DIR, dot);
+        if (!w) break;
+        pos += w;
+        ++idx;
+    }
+
+    if (idx >= 2 && pos < cap && vfs->ops && vfs->ops->readdir) {
+        struct guest_vfs_dir_item items[32];
+        uint32_t count = 0;
+        int err = vfs->ops->readdir(vfs->ctx, g->path, idx - 2, items, 32, &count);
+        if (err) {
+            if (!pos) return err;
+            g->dir_index = idx;
+            return 0;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            size_t w = guest_vfs_pack_dirent(buf + pos, cap - pos, items[i].ino,
+                                             idx + 1, items[i].d_type, items[i].name);
+            if (!w) break;
+            pos += w;
+            ++idx;
+        }
+    }
+    g->dir_index = idx;
+    *out_bytes = pos;
+    return 0;
+}
+
+static uint32_t guest_vfs_vtype(uint16_t mode) {
+    switch (mode & 0170000) {
+    case 0100000: return 1; // VREG
+    case 0040000: return 2; // VDIR
+    case 0060000: return 3; // VBLK
+    case 0020000: return 4; // VCHR
+    case 0120000: return 5; // VLNK
+    case 0140000: return 6; // VSOCK
+    case 0010000: return 7; // VFIFO
+    default: return 0;
+    }
+}
+
+static int guest_vfs_pack_attrlist(const char *resolved, const uint8_t st[STAT_BYTES],
+                                   const uint8_t req_hdr[24], uint8_t *out,
+                                   size_t out_cap, size_t *out_len) {
+    uint16_t bitmapcount = vfs_u16(req_hdr + 0);
+    uint32_t common = vfs_u32(req_hdr + 4);
+    uint32_t vol = vfs_u32(req_hdr + 8);
+    uint32_t dir = vfs_u32(req_hdr + 12);
+    uint32_t file = vfs_u32(req_hdr + 16);
+    uint32_t fork = vfs_u32(req_hdr + 20);
+    if (bitmapcount != DARWIN_ATTR_BIT_MAP_COUNT) return DARWIN_EINVAL;
+    const uint32_t supported_cmn = UINT32_C(0x80000000) | DARWIN_ATTR_CMN_NAME |
+                                   DARWIN_ATTR_CMN_OBJTYPE | DARWIN_ATTR_CMN_OBJID;
+    if ((common & ~supported_cmn) || vol || dir || file || fork)
+        return DARWIN_ENOTSUP;
+    if (out_cap < 4) return DARWIN_EINVAL;
+
+    const char *base = strrchr(resolved, '/');
+    const char *name = (base && base[1]) ? base + 1 : "/";
+    size_t name_bytes = strlen(name) + 1;
+    size_t name_padded = (name_bytes + 3u) & ~(size_t)3u;
+
+    size_t fixed = 4;
+    if (common & UINT32_C(0x80000000)) fixed += 20;
+    if (common & DARWIN_ATTR_CMN_NAME) fixed += 8;
+    if (common & DARWIN_ATTR_CMN_OBJTYPE) fixed += 4;
+    if (common & DARWIN_ATTR_CMN_OBJID) fixed += 8;
+    size_t total = fixed + ((common & DARWIN_ATTR_CMN_NAME) ? name_padded : 0);
+    if (total > out_cap) return DARWIN_EINVAL;
+
+    memset(out, 0, total);
+    vfs_put_u32(out, (uint32_t)total);
+    size_t cur = 4;
+    if (common & UINT32_C(0x80000000)) {
+        vfs_put_u32(out + cur, common & ~UINT32_C(0x80000000));
+        cur += 20;
+    }
+    size_t var_off = fixed;
+    if (common & DARWIN_ATTR_CMN_NAME) {
+        vfs_put_u32(out + cur, (uint32_t)(var_off - cur));
+        vfs_put_u32(out + cur + 4, (uint32_t)name_bytes);
+        memcpy(out + var_off, name, name_bytes);
+        cur += 8;
+    }
+    if (common & DARWIN_ATTR_CMN_OBJTYPE) {
+        vfs_put_u32(out + cur, guest_vfs_vtype(vfs_u16(st + 4)));
+        cur += 4;
+    }
+    if (common & DARWIN_ATTR_CMN_OBJID) {
+        uint64_t ino = vfs_u64(st + 8);
+        vfs_put_u32(out + cur, (uint32_t)ino);
+        vfs_put_u32(out + cur + 4, 0);
+    }
+    *out_len = total;
+    return 0;
+}
+
+// SOCK_SEQPACKET client talking to relict_system_volume.VfsSocketServer.
+static int vfs_sock_rpc(int fd, uint8_t op, const uint8_t *req_body, size_t req_len,
+                        uint8_t *resp_body, size_t resp_cap, size_t *out_len) {
+    *out_len = 0;
+    if (fd < 0 || req_len > 1536) return DARWIN_EIO;
+    uint8_t req[8 + 1536];
+    req[0] = DARWIN_VFS_PROTO_VERSION;
+    req[1] = op;
+    req[2] = 0;
+    req[3] = 0;
+    vfs_put_u32(req + 4, (uint32_t)req_len);
+    if (req_len) memcpy(req + 8, req_body, req_len);
+    if (send(fd, req, 8 + req_len, MSG_NOSIGNAL) != (ssize_t)(8 + req_len))
+        return DARWIN_EIO;
+    uint8_t resp[8 + DARWIN_VFS_MAX_READ + 256];
+    ssize_t got = recv(fd, resp, sizeof(resp), 0);
+    if (got < 8 || resp[0] != DARWIN_VFS_PROTO_VERSION) return DARWIN_EIO;
+    int status = resp[1];
+    uint32_t payload_len = vfs_u32(resp + 4);
+    if ((size_t)got != 8u + payload_len) return DARWIN_EIO;
+    if (status) return status;
+    if (payload_len > resp_cap) return DARWIN_EIO;
+    if (payload_len) memcpy(resp_body, resp + 8, payload_len);
+    *out_len = payload_len;
+    return 0;
+}
+
+static int vfs_sock_lstat(void *ctx, const char *path, uint8_t out_stat[STAT_BYTES]) {
+    int fd = *(const int *)ctx;
+    size_t plen = strlen(path), rlen = 0;
+    int err = vfs_sock_rpc(fd, DARWIN_VFS_OP_LSTAT, (const uint8_t *)path, plen,
+                           out_stat, STAT_BYTES, &rlen);
+    if (err) return err;
+    return rlen == STAT_BYTES ? 0 : DARWIN_EIO;
+}
+
+static int vfs_sock_readlink(void *ctx, const char *path,
+                             char out[DARWIN_VFS_MAX_PATH + 1], size_t *out_len) {
+    int fd = *(const int *)ctx;
+    size_t plen = strlen(path), rlen = 0;
+    int err = vfs_sock_rpc(fd, DARWIN_VFS_OP_READLINK, (const uint8_t *)path, plen,
+                           (uint8_t *)out, DARWIN_VFS_MAX_PATH, &rlen);
+    if (err) return err;
+    out[rlen] = '\0';
+    *out_len = rlen;
+    return 0;
+}
+
+static int vfs_sock_read_at(void *ctx, const char *path, uint64_t offset,
+                            uint8_t *buf, size_t req, size_t *out_len) {
+    int fd = *(const int *)ctx;
+    size_t plen = strlen(path);
+    if (12 + plen > 1536 || req > DARWIN_VFS_MAX_READ) return DARWIN_EINVAL;
+    uint8_t body[12 + DARWIN_VFS_MAX_PATH];
+    vfs_put_u64(body + 0, offset);
+    vfs_put_u32(body + 8, (uint32_t)req);
+    memcpy(body + 12, path, plen);
+    return vfs_sock_rpc(fd, DARWIN_VFS_OP_READ_AT, body, 12 + plen, buf, req, out_len);
+}
+
+static int vfs_sock_readdir(void *ctx, const char *path, uint32_t start_idx,
+                            struct guest_vfs_dir_item *items, uint32_t max_items,
+                            uint32_t *out_count) {
+    *out_count = 0;
+    int fd = *(const int *)ctx;
+    size_t plen = strlen(path);
+    if (8 + plen > 1536) return DARWIN_EINVAL;
+    uint8_t body[8 + DARWIN_VFS_MAX_PATH];
+    vfs_put_u32(body + 0, start_idx);
+    vfs_put_u32(body + 4, max_items);
+    memcpy(body + 8, path, plen);
+    uint8_t raw[60000];
+    size_t rlen = 0;
+    int err = vfs_sock_rpc(fd, DARWIN_VFS_OP_READDIR, body, 8 + plen, raw, sizeof(raw), &rlen);
+    if (err) return err;
+    size_t off = 0;
+    uint32_t count = 0;
+    while (off + 11 <= rlen && count < max_items) {
+        uint64_t ino = vfs_u64(raw + off);
+        uint8_t dtype = raw[off + 8];
+        uint16_t nlen = vfs_u16(raw + off + 9);
+        off += 11;
+        if (!nlen || nlen > 255 || off + nlen > rlen) break;
+        items[count].ino = ino;
+        items[count].d_type = dtype;
+        memcpy(items[count].name, raw + off, nlen);
+        items[count].name[nlen] = '\0';
+        off += nlen;
+        ++count;
+    }
+    *out_count = count;
+    return 0;
+}
+
+static const struct guest_vfs_ops g_vfs_sock_ops = {
+    .lstat = vfs_sock_lstat,
+    .readlink = vfs_sock_readlink,
+    .read_at = vfs_sock_read_at,
+    .readdir = vfs_sock_readdir,
+};
 
 static uint32_t mig_get_u32(const uint8_t *p) {
     uint32_t v;
@@ -1814,7 +2608,13 @@ static void write_regs(pid_t child, struct user_pt_regs *r) {
     if (ptrace(PTRACE_SETREGSET, child, NT_PRSTATUS, &iov) < 0) sysfail("set guest registers");
 }
 
+static int g_vfs_sock_fd = -1;
+
 static void run_child(void) {
+    if (g_vfs_sock_fd >= 0) {
+        close(g_vfs_sock_fd);
+        g_vfs_sock_fd = -1;
+    }
     if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || ptrace(PTRACE_TRACEME, 0, 0, 0) < 0 ||
         raise(SIGSTOP)) _exit(125);
     // After this filter is installed, the process has no permitted syscalls.
@@ -2255,6 +3055,7 @@ struct trap_counts {
     unsigned abs_time, cont_time, timebase, platform_set, platform_get;
     unsigned getpid, getppid, getuid, geteuid, getgid, getegid, sigprocmask;
     unsigned issetugid, bsdthread_register, thread_selfid, csops, sysctl, sysctl_miss, getentropy;
+    unsigned vfs_stat, vfs_open, vfs_read, vfs_close, vfs_fcntl, vfs_dir, vfs_attr, vfs_miss;
     unsigned shared_region, reply_ports_issued, excl_runs, linear_blocks, total;
 };
 
@@ -2362,6 +3163,29 @@ static bool guest_copyout(pid_t child, const struct trace_options *opts,
     return true;
 }
 
+static int guest_copy_cstr(pid_t child, const struct trace_options *opts,
+                         const struct image *dyld, uint64_t addr,
+                         char *buf, size_t cap) {
+    if (!cap) return DARWIN_EINVAL;
+    size_t pos = 0;
+    while (pos < cap) {
+        size_t chunk = cap - pos;
+        if (chunk > 64) chunk = 64;
+        // Shrink chunk if near the end of a mapped guest segment/page.
+        while (chunk > 1 && !guest_range_ok(opts, dyld, addr + pos, chunk, false))
+            chunk /= 2;
+        if (!guest_range_ok(opts, dyld, addr + pos, chunk, false))
+            return pos ? DARWIN_EFAULT : DARWIN_EFAULT;
+        struct iovec local = {buf + pos, chunk};
+        struct iovec remote = {(void *)(uintptr_t)(addr + pos), chunk};
+        if (process_vm_readv(child, &local, 1, &remote, 1, 0) != (ssize_t)chunk)
+            return DARWIN_EFAULT;
+        if (memchr(buf + pos, '\0', chunk)) return 0;
+        pos += chunk;
+    }
+    return DARWIN_ENAMETOOLONG;
+}
+
 static void reply_mach(pid_t child, struct user_pt_regs *r, uint64_t kr) {
     r->regs[0] = kr;
     write_regs(child, r);
@@ -2457,7 +3281,8 @@ static void print_trap_summary(const struct trap_counts *c) {
            "vm=%u/%u/%u/%u mmap=%u mprotect=%u madvise=%u gettimeofday=%u "
            "abs_time=%u cont_time=%u timebase=%u platform=%u/%u "
            "pid=%u/%u uid=%u/%u gid=%u/%u sigprocmask=%u issetugid=%u bsdthread_reg=%u thread_selfid=%u csops=%u "
-           "sysctl=%u (miss=%u) getentropy=%u shared_region=%u excl=%u linear=%u\n",
+           "sysctl=%u (miss=%u) getentropy=%u shared_region=%u "
+           "vfs=%u/%u/%u/%u/%u/%u/%u (miss=%u) excl=%u linear=%u\n",
            c->total, c->task_self, c->reply_port, c->host_self, c->thread_self,
            c->port_alloc, c->port_mod, c->port_dealloc, c->mach_msg, c->sem_signal,
            c->vm_map, c->vm_alloc, c->vm_dealloc, c->vm_protect, c->mmap_anon,
@@ -2466,7 +3291,10 @@ static void print_trap_summary(const struct trap_counts *c) {
            c->getpid, c->getppid, c->getuid, c->geteuid, c->getgid, c->getegid,
            c->sigprocmask, c->issetugid, c->bsdthread_register, c->thread_selfid,
            c->csops, c->sysctl, c->sysctl_miss,
-           c->getentropy, c->shared_region, c->excl_runs, c->linear_blocks);
+           c->getentropy, c->shared_region,
+           c->vfs_stat, c->vfs_open, c->vfs_read, c->vfs_close, c->vfs_fcntl,
+           c->vfs_dir, c->vfs_attr, c->vfs_miss,
+           c->excl_runs, c->linear_blocks);
 }
 
 // Linux arm64 defines user_pt_regs.regs as __u64 (unsigned long long), which
@@ -2515,7 +3343,7 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
     uint64_t orig_args[8];
     for (unsigned i = 0; i < 8; ++i) orig_args[i] = r->regs[i];
     struct darwin_call call = decode_darwin_call(r->regs[16], orig_args);
-    char detail[256] = {0};
+    char detail[320] = {0};
 
     if (call.kind == CALL_PLATFORM) {
         if ((uint32_t)call.num == 2) {
@@ -2842,6 +3670,106 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
     }
 
     switch (call.num) {
+    case 3:
+    case 396:
+    case 153:
+    case 414: {
+        if (!opts->vfs) return false;
+        int fd = (int)(int32_t)call.args[0];
+        uint64_t dst = call.args[1], nbyte = call.args[2];
+        bool is_pread = (call.num == 153 || call.num == 414);
+        int64_t off_arg = is_pread ? (int64_t)call.args[3] : 0;
+        struct guest_fd *g = guest_vfs_get_fd(opts->vfs, fd);
+        if (!g) {
+            reply_bsd(child, r, DARWIN_EBADF, 0, 0);
+            ++counts->vfs_read;
+            return true;
+        }
+        size_t req = nbyte > DARWIN_VFS_MAX_READ ? DARWIN_VFS_MAX_READ : (size_t)nbyte;
+        uint8_t buf[DARWIN_VFS_MAX_READ];
+        size_t got = 0;
+        int err = guest_vfs_pread(opts->vfs, g, is_pread ? off_arg : g->offset, buf, req, &got);
+        if (!err && got && !guest_copyout(child, opts, dyld, dst, buf, got))
+            err = DARWIN_EFAULT;
+        if (!err && !is_pread && g->kind == GFD_REG)
+            g->offset += (int64_t)got;
+        reply_bsd(child, r, err, err ? 0 : (uint64_t)got, 0);
+        ++counts->vfs_read;
+        snprintf(detail, sizeof(detail), "%s fd=%d req=%zu got=%zu err=%d",
+                 is_pread ? "pread" : "read", fd, req, got, err);
+        log_trap_action(counts->vfs_read, region, off, "vfs_read", detail);
+        return true;
+    }
+    case 4:
+    case 397: {
+        if (!opts->vfs) return false;
+        int fd = (int)(int32_t)call.args[0];
+        uint64_t src = call.args[1], len = call.args[2];
+        struct guest_fd *g = guest_vfs_get_fd(opts->vfs, fd);
+        bool is_console = (g && g->kind == GFD_DEV_CONSOLE) || (!g && (fd == 1 || fd == 2));
+        if (!g && !is_console) {
+            reply_bsd(child, r, DARWIN_EBADF, 0, 0);
+            return true;
+        }
+        if (g && (g->kind == GFD_DEV_NULL || g->kind == GFD_DEV_ZERO)) {
+            reply_bsd(child, r, 0, len, 0);
+            return true;
+        }
+        if (is_console) {
+            if (len > 4096) {
+                reply_bsd(child, r, DARWIN_EINVAL, 0, 0);
+                return true;
+            }
+            uint8_t buf[512];
+            size_t shown = len < sizeof(buf) ? (size_t)len : sizeof(buf);
+            if (shown && !guest_copyin(child, opts, dyld, src, buf, shown)) {
+                reply_bsd(child, r, DARWIN_EFAULT, 0, 0);
+                return true;
+            }
+            printf("Guest console (fd=%d): ", fd);
+            for (size_t i = 0; i < shown; ++i)
+                putchar(buf[i] >= 32 && buf[i] < 127 ? buf[i] : '.');
+            if (len > shown) printf("... (+%" PRIu64 " bytes)", len - shown);
+            putchar('\n');
+            reply_bsd(child, r, 0, len, 0);
+            return true;
+        }
+        reply_bsd(child, r, DARWIN_EROFS, 0, 0);
+        return true;
+    }
+    case 5:
+    case 398:
+    case 463:
+    case 464: {
+        if (!opts->vfs) return false;
+        bool is_at = (call.num == 463 || call.num == 464);
+        int dirfd = is_at ? (int)(int32_t)call.args[0] : DARWIN_AT_FDCWD;
+        uint64_t path_ptr = is_at ? call.args[1] : call.args[0];
+        int oflags = (int)(uint32_t)(is_at ? call.args[2] : call.args[1]);
+        char path[DARWIN_VFS_MAX_PATH + 1] = {0};
+        int new_fd = -1;
+        int err = guest_copy_cstr(child, opts, dyld, path_ptr, path, sizeof(path));
+        if (!err && is_at) err = guest_vfs_join_at(opts->vfs, dirfd, path);
+        if (!err) err = guest_vfs_open(opts->vfs, path, oflags, &new_fd);
+        if (err == DARWIN_ENOENT) ++counts->vfs_miss;
+        ++counts->vfs_open;
+        reply_bsd(child, r, err, err ? 0 : (uint64_t)new_fd, 0);
+        snprintf(detail, sizeof(detail), "\"%.160s\" flags=%#x fd=%d err=%d",
+                 err == DARWIN_EFAULT ? "<efault>" : path, oflags, new_fd, err);
+        log_trap_action(counts->vfs_open, region, off, "open", detail);
+        return true;
+    }
+    case 6:
+    case 399: {
+        if (!opts->vfs) return false;
+        int fd = (int)(int32_t)call.args[0];
+        int err = (fd >= 0 && fd <= 2) ? 0 : guest_vfs_close(opts->vfs, fd);
+        ++counts->vfs_close;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "fd=%d err=%d", fd, err);
+        log_trap_action(counts->vfs_close, region, off, "close", detail);
+        return true;
+    }
     case 20:
         ++counts->getpid;
         reply_bsd(child, r, 0, fixture_pid, 0);
@@ -2858,11 +3786,44 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         reply_bsd(child, r, 0, 0, 0);
         log_trap_action(counts->geteuid, region, off, "geteuid", "euid=0");
         return true;
-    case 39:
-        ++counts->getppid;
-        reply_bsd(child, r, 0, 1, 0);
-        log_trap_action(counts->getppid, region, off, "getppid", "ppid=1");
+    case 33:
+    case 466: {
+        if (!opts->vfs) return false;
+        bool is_at = (call.num == 466);
+        int dirfd = is_at ? (int)(int32_t)call.args[0] : DARWIN_AT_FDCWD;
+        uint64_t path_ptr = is_at ? call.args[1] : call.args[0];
+        int amode = (int)(uint32_t)(is_at ? call.args[2] : call.args[1]);
+        char path[DARWIN_VFS_MAX_PATH + 1] = {0}, resolved[DARWIN_VFS_MAX_PATH + 1] = {0};
+        uint8_t st[STAT_BYTES] = {0};
+        int err = guest_copy_cstr(child, opts, dyld, path_ptr, path, sizeof(path));
+        if (!err && is_at) err = guest_vfs_join_at(opts->vfs, dirfd, path);
+        if (!err) err = guest_vfs_resolve(opts->vfs, path, true, resolved, st);
+        if (!err && (amode & 2)) {
+            enum guest_fd_kind dk = guest_vfs_dev_kind(resolved);
+            if (dk != GFD_DEV_NULL && dk != GFD_DEV_ZERO && dk != GFD_DEV_CONSOLE)
+                err = DARWIN_EROFS;
+        }
+        if (!err && (amode & 1)) {
+            uint16_t mode = vfs_u16(st + 4);
+            if ((mode & 0170000) != 0040000 && !(mode & 0111))
+                err = DARWIN_EACCES;
+        }
+        if (err == DARWIN_ENOENT) ++counts->vfs_miss;
+        ++counts->vfs_stat;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "\"%.160s\" mode=%#x err=%d",
+                 err == DARWIN_EFAULT ? "<efault>" : path, amode, err);
+        log_trap_action(counts->vfs_stat, region, off, "access", detail);
         return true;
+    }
+    case 39: {
+        unsigned ppid = guest_effective_ppid(fixture_pid);
+        ++counts->getppid;
+        reply_bsd(child, r, 0, ppid, 0);
+        snprintf(detail, sizeof(detail), "ppid=%u", ppid);
+        log_trap_action(counts->getppid, region, off, "getppid", detail);
+        return true;
+    }
     case 43:
         ++counts->getegid;
         reply_bsd(child, r, 0, 0, 0);
@@ -2873,6 +3834,161 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         reply_bsd(child, r, 0, 0, 0);
         log_trap_action(counts->getgid, region, off, "getgid", "gid=0");
         return true;
+    case 58: {
+        if (!opts->vfs) return false;
+        uint64_t path_ptr = call.args[0], buf_ptr = call.args[1], bufsiz = call.args[2];
+        char path[DARWIN_VFS_MAX_PATH + 1] = {0}, resolved[DARWIN_VFS_MAX_PATH + 1] = {0};
+        char target[DARWIN_VFS_MAX_PATH + 1] = {0};
+        uint8_t st[STAT_BYTES] = {0};
+        size_t tlen = 0, copy_n = 0;
+        int err = guest_copy_cstr(child, opts, dyld, path_ptr, path, sizeof(path));
+        if (!err) err = guest_vfs_resolve(opts->vfs, path, false, resolved, st);
+        if (!err && (vfs_u16(st + 4) & 0170000) != 0120000) err = DARWIN_EINVAL;
+        if (!err) err = guest_vfs_readlink_raw(opts->vfs, resolved, target, &tlen);
+        if (!err) {
+            copy_n = tlen < (size_t)bufsiz ? tlen : (size_t)bufsiz;
+            if (copy_n && !guest_copyout(child, opts, dyld, buf_ptr, target, copy_n))
+                err = DARWIN_EFAULT;
+        }
+        if (err == DARWIN_ENOENT) ++counts->vfs_miss;
+        ++counts->vfs_stat;
+        reply_bsd(child, r, err, err ? 0 : (uint64_t)copy_n, 0);
+        snprintf(detail, sizeof(detail), "\"%.160s\" len=%zu err=%d",
+                 err == DARWIN_EFAULT ? "<efault>" : path, copy_n, err);
+        log_trap_action(counts->vfs_stat, region, off, "readlink", detail);
+        return true;
+    }
+    case 92:
+    case 406: {
+        if (!opts->vfs) return false;
+        int fd = (int)(int32_t)call.args[0];
+        int cmd = (int)(int32_t)call.args[1];
+        uint64_t arg = call.args[2];
+        uint64_t rv = 0;
+        char path_out[DARWIN_VFS_MAX_PATH + 1];
+        bool is_path = false;
+        int err = guest_vfs_fcntl(opts->vfs, fd, cmd, arg, &rv, path_out, &is_path);
+        if (!err && is_path) {
+            if (!guest_copyout(child, opts, dyld, arg, path_out, strlen(path_out) + 1))
+                err = DARWIN_EFAULT;
+        }
+        ++counts->vfs_fcntl;
+        reply_bsd(child, r, err, err ? 0 : rv, 0);
+        snprintf(detail, sizeof(detail), "fd=%d cmd=%d rv=%" PRIu64 " err=%d", fd, cmd, rv, err);
+        log_trap_action(counts->vfs_fcntl, region, off, "fcntl", detail);
+        return true;
+    }
+    case 199: {
+        if (!opts->vfs) return false;
+        int fd = (int)(int32_t)call.args[0];
+        int64_t seek_off = (int64_t)call.args[1];
+        int whence = (int)(int32_t)call.args[2];
+        int64_t next = 0;
+        int err = guest_vfs_lseek(guest_vfs_get_fd(opts->vfs, fd), seek_off, whence, &next);
+        ++counts->vfs_read;
+        reply_bsd(child, r, err, err ? 0 : (uint64_t)next, 0);
+        snprintf(detail, sizeof(detail), "fd=%d off=%" PRId64 " whence=%d pos=%" PRId64 " err=%d",
+                 fd, seek_off, whence, next, err);
+        log_trap_action(counts->vfs_read, region, off, "lseek", detail);
+        return true;
+    }
+    case 220: {
+        if (!opts->vfs) return false;
+        uint64_t path_ptr = call.args[0], al_ptr = call.args[1];
+        uint64_t buf_ptr = call.args[2], buf_size = call.args[3];
+        uint64_t options = call.args[4];
+        char path[DARWIN_VFS_MAX_PATH + 1] = {0}, resolved[DARWIN_VFS_MAX_PATH + 1] = {0};
+        uint8_t st[STAT_BYTES] = {0}, al[24] = {0}, abuf[2048] = {0};
+        size_t alen = 0;
+        int err = guest_copy_cstr(child, opts, dyld, path_ptr, path, sizeof(path));
+        if (!err && !guest_copyin(child, opts, dyld, al_ptr, al, sizeof(al)))
+            err = DARWIN_EFAULT;
+        if (!err)
+            err = guest_vfs_resolve(opts->vfs, path, !(options & DARWIN_FSOPT_NOFOLLOW), resolved, st);
+        if (!err) {
+            size_t cap = buf_size < sizeof(abuf) ? (size_t)buf_size : sizeof(abuf);
+            err = guest_vfs_pack_attrlist(resolved, st, al, abuf, cap, &alen);
+        }
+        if (!err && alen && !guest_copyout(child, opts, dyld, buf_ptr, abuf, alen))
+            err = DARWIN_EFAULT;
+        if (err == DARWIN_ENOENT) ++counts->vfs_miss;
+        ++counts->vfs_attr;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "\"%.120s\" cmn=%#x vol=%#x dir=%#x file=%#x err=%d",
+                 err == DARWIN_EFAULT ? "<efault>" : path,
+                 vfs_u32(al + 4), vfs_u32(al + 8), vfs_u32(al + 12), vfs_u32(al + 16), err);
+        log_trap_action(counts->vfs_attr, region, off, "getattrlist", detail);
+        return true;
+    }
+    case 338:
+    case 340:
+    case 469: {
+        if (!opts->vfs) return false;
+        bool is_at = (call.num == 469);
+        bool follow = (call.num == 338);
+        int dirfd = is_at ? (int)(int32_t)call.args[0] : DARWIN_AT_FDCWD;
+        uint64_t path_ptr = is_at ? call.args[1] : call.args[0];
+        uint64_t dst = is_at ? call.args[2] : call.args[1];
+        if (is_at) follow = !(call.args[3] & DARWIN_AT_SYMLINK_NOFOLLOW);
+        char path[DARWIN_VFS_MAX_PATH + 1] = {0}, resolved[DARWIN_VFS_MAX_PATH + 1] = {0};
+        uint8_t st[STAT_BYTES] = {0};
+        int err = guest_copy_cstr(child, opts, dyld, path_ptr, path, sizeof(path));
+        if (!err && is_at) err = guest_vfs_join_at(opts->vfs, dirfd, path);
+        if (!err) err = guest_vfs_resolve(opts->vfs, path, follow, resolved, st);
+        if (!err && !guest_copyout(child, opts, dyld, dst, st, STAT_BYTES))
+            err = DARWIN_EFAULT;
+        if (err == DARWIN_ENOENT) ++counts->vfs_miss;
+        ++counts->vfs_stat;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "\"%.160s\" mode=%#o err=%d",
+                 err == DARWIN_EFAULT ? "<efault>" : path,
+                 err ? 0u : (unsigned)vfs_u16(st + 4), err);
+        log_trap_action(counts->vfs_stat, region, off,
+                        call.num == 340 ? "lstat64" : (is_at ? "fstatat64" : "stat64"), detail);
+        return true;
+    }
+    case 339: {
+        if (!opts->vfs) return false;
+        int fd = (int)(int32_t)call.args[0];
+        uint64_t dst = call.args[1];
+        uint8_t st[STAT_BYTES];
+        int err = 0;
+        if (fd >= 0 && fd <= 2) {
+            const struct synth_vfs_entry *c = guest_vfs_find_synth("/dev/console");
+            guest_vfs_pack_synth_stat(c, st);
+        } else {
+            struct guest_fd *g = guest_vfs_get_fd(opts->vfs, fd);
+            if (!g) err = DARWIN_EBADF;
+            else memcpy(st, g->stat, STAT_BYTES);
+        }
+        if (!err && !guest_copyout(child, opts, dyld, dst, st, STAT_BYTES))
+            err = DARWIN_EFAULT;
+        ++counts->vfs_stat;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "fd=%d err=%d", fd, err);
+        log_trap_action(counts->vfs_stat, region, off, "fstat64", detail);
+        return true;
+    }
+    case 344: {
+        if (!opts->vfs) return false;
+        int fd = (int)(int32_t)call.args[0];
+        uint64_t dst = call.args[1], nbytes = call.args[2], basep = call.args[3];
+        struct guest_fd *g = guest_vfs_get_fd(opts->vfs, fd);
+        uint8_t dbuf[8192];
+        size_t cap = nbytes < sizeof(dbuf) ? (size_t)nbytes : sizeof(dbuf);
+        size_t out_bytes = 0;
+        uint64_t base_val = 0;
+        int err = guest_vfs_getdirentries64(opts->vfs, g, dbuf, cap, &out_bytes, &base_val);
+        if (!err && out_bytes && !guest_copyout(child, opts, dyld, dst, dbuf, out_bytes))
+            err = DARWIN_EFAULT;
+        if (!err && basep && !guest_copyout(child, opts, dyld, basep, &base_val, sizeof(base_val)))
+            err = DARWIN_EFAULT;
+        ++counts->vfs_dir;
+        reply_bsd(child, r, err, err ? 0 : (uint64_t)out_bytes, 0);
+        snprintf(detail, sizeof(detail), "fd=%d bytes=%zu err=%d", fd, out_bytes, err);
+        log_trap_action(counts->vfs_dir, region, off, "getdirentries64", detail);
+        return true;
+    }
     case 48: {
         int how = (int)(uint32_t)call.args[0];
         uint64_t mask_ptr = call.args[1], omask_ptr = call.args[2];
@@ -3178,7 +4294,7 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                                     struct user_pt_regs r, uint32_t reply_port, struct port_space *ports,
                                     const struct trace_options *opts) {
     bool queried_region = false;
-    const unsigned fixture_pid = opts->target ? opts->target->fixture_pid : 2;
+    const unsigned fixture_pid = guest_effective_pid(opts);
     unsigned stats = 0, writes = 0, clocks = 0, pid_queries = 0;
     uint32_t host_port = 0, calendar_clock_port = 0, system_clock_port = 0;
     struct trap_counts counts = {0};
@@ -3750,8 +4866,25 @@ int main(int argc, char **argv) {
     }
 #endif
     bool sealed = argc > 1 && !strcmp(argv[1], "--sealed");
-    bool sealed_trace = sealed && argc == 7 && !strncmp(argv[2], "--trace-", 8);
+    int vfs_fd = -1;
+    bool has_vfs_flag = sealed && argc == 9 && !strcmp(argv[7], "--vfs-fd");
+    bool sealed_trace = sealed && (argc == 7 || has_vfs_flag) && !strncmp(argv[2], "--trace-", 8);
     if (sealed && !sealed_trace && argc != 6) return 2;
+    if (has_vfs_flag) {
+        char *end = NULL;
+        errno = 0;
+        long parsed = strtol(argv[8], &end, 10);
+        if (errno || end == argv[8] || *end || parsed < 3 || parsed > INT32_MAX)
+            fail("invalid VFS socket descriptor");
+        int so_type = 0;
+        socklen_t so_len = sizeof(so_type);
+        if (getsockopt((int)parsed, SOL_SOCKET, SO_TYPE, &so_type, &so_len) < 0 ||
+            so_type != SOCK_SEQPACKET)
+            fail("expected AF_UNIX SOCK_SEQPACKET VFS descriptor");
+        if (fcntl((int)parsed, F_SETFD, FD_CLOEXEC) < 0)
+            sysfail("set CLOEXEC on VFS descriptor");
+        vfs_fd = (int)parsed;
+    }
     bool diagnostic = sealed_trace || (argc == 5 && !strcmp(argv[3], "--console"));
     const struct system_target *target = NULL;
     const char *prefix = sealed_trace ? "--trace-" : diagnostic ? "--" : "--map-";
@@ -3843,9 +4976,23 @@ int main(int argc, char **argv) {
     uintptr_t sp = build_stack(main.header, system_path ? system_path : "/relict/entry-probe", &opts);
 #ifdef __aarch64__
     struct guest_vm_arena vm_arena = {0};
+    struct guest_vfs vfs_state;
     if (allow_exec) {
         reserve_guest_vm_arena(&vm_arena);
         opts.vm = &vm_arena;
+        if (vfs_fd >= 0) {
+            guest_vfs_init(&vfs_state, &g_vfs_sock_ops, &vfs_fd);
+            vfs_state.sock_fd = vfs_fd;
+            g_vfs_sock_fd = vfs_fd;
+            printf("VFS: verified read-only APFS rootfs socket attached (fd=%d)\n", vfs_fd);
+        } else {
+            guest_vfs_init(&vfs_state, NULL, NULL);
+        }
+        opts.vfs = &vfs_state;
+    }
+#else
+    if (vfs_fd >= 0) {
+        printf("VFS: verified read-only APFS rootfs socket validated (fd=%d)\n", vfs_fd);
     }
 #endif
     printf("Mapped: dyld=%zu main=%zu cache=%zu (%s) entry=%#" PRIx64 " stack=%#" PRIxPTR "\n",

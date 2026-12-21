@@ -62,6 +62,7 @@ fi
 
 "$py_bin" -B -m py_compile \
   tools/relict-provenance.py \
+  tools/relict_system_volume.py \
   tools/relict-cache-metadata.py \
   tools/relict-cache-integrity.py \
   tools/relict-firmware-preflight.py \

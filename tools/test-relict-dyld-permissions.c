@@ -723,7 +723,336 @@ static void check_darwin_low_va(const struct image *dyld, const struct image *la
     puts("PASS: Darwin low-VA placement (ISA_MASK/FAST_DATA_MASK, arena, dyld, stack)");
 }
 
+struct mock_vfs_file {
+    const char *path;
+    uint16_t mode;
+    uint64_t ino;
+    const char *data;
+    const char *target;
+};
+
+static const struct mock_vfs_file g_mock_files[] = {
+    {"/",                0040755, 2,  NULL,              NULL},
+    {"/sbin",            0040755, 10, NULL,              NULL},
+    {"/sbin/launchd",    0100755, 11, "MOCK_LAUNCHD_BIN", NULL},
+    {"/etc",             0120755, 12, NULL,              "private/etc"},
+    {"/private",         0040755, 13, NULL,              NULL},
+    {"/private/etc",     0040755, 14, NULL,              NULL},
+    {"/private/etc/hosts", 0100644, 15, "127.0.0.1 localhost\n", NULL},
+    {"/loopA",           0120755, 16, NULL,              "/loopB"},
+    {"/loopB",           0120755, 17, NULL,              "/loopA"},
+    {"/escape",          0120755, 18, NULL,              "../../../sbin/launchd"},
+    {"/dev/dtracehelper", 0020666, 19, NULL,             NULL},
+};
+
+static const struct mock_vfs_file *mock_find(const char *path) {
+    for (size_t i = 0; i < sizeof(g_mock_files) / sizeof(g_mock_files[0]); ++i)
+        if (!strcmp(g_mock_files[i].path, path)) return &g_mock_files[i];
+    return NULL;
+}
+
+static int mock_lstat(void *ctx, const char *path, uint8_t out_stat[STAT_BYTES]) {
+    (void)ctx;
+    const struct mock_vfs_file *f = mock_find(path);
+    if (!f) return DARWIN_ENOENT;
+    memset(out_stat, 0, STAT_BYTES);
+    uint64_t sz = f->data ? strlen(f->data) : (f->target ? strlen(f->target) : 0);
+    vfs_put_u32(out_stat + 0, 1u);
+    vfs_put_u16(out_stat + 4, f->mode);
+    vfs_put_u16(out_stat + 6, (f->mode & 0170000) == 0040000 ? 2u : 1u);
+    vfs_put_u64(out_stat + 8, f->ino);
+    vfs_put_u64(out_stat + 96, sz);
+    vfs_put_u32(out_stat + 112, 4096u);
+    return 0;
+}
+
+static int mock_readlink(void *ctx, const char *path,
+                         char out[DARWIN_VFS_MAX_PATH + 1], size_t *out_len) {
+    (void)ctx;
+    const struct mock_vfs_file *f = mock_find(path);
+    if (!f) return DARWIN_ENOENT;
+    if (!f->target) return DARWIN_EINVAL;
+    size_t n = strlen(f->target);
+    memcpy(out, f->target, n + 1);
+    *out_len = n;
+    return 0;
+}
+
+static int mock_read_at(void *ctx, const char *path, uint64_t offset,
+                        uint8_t *buf, size_t req, size_t *out_len) {
+    (void)ctx;
+    const struct mock_vfs_file *f = mock_find(path);
+    if (!f) return DARWIN_ENOENT;
+    if (!f->data) return DARWIN_EISDIR;
+    size_t total = strlen(f->data);
+    if (offset >= total) {
+        *out_len = 0;
+        return 0;
+    }
+    size_t n = total - (size_t)offset;
+    if (n > req) n = req;
+    memcpy(buf, f->data + offset, n);
+    *out_len = n;
+    return 0;
+}
+
+static int mock_readdir(void *ctx, const char *path, uint32_t start_idx,
+                        struct guest_vfs_dir_item *items, uint32_t max_items,
+                        uint32_t *out_count) {
+    (void)ctx;
+    *out_count = 0;
+    if (strcmp(path, "/sbin") != 0) return 0;
+    if (start_idx > 0 || max_items == 0) return 0;
+    items[0].ino = 11;
+    items[0].d_type = DARWIN_DT_REG;
+    strcpy(items[0].name, "launchd");
+    *out_count = 1;
+    return 0;
+}
+
+static const struct guest_vfs_ops g_mock_vfs_ops = {
+    .lstat = mock_lstat,
+    .readlink = mock_readlink,
+    .read_at = mock_read_at,
+    .readdir = mock_readdir,
+};
+
+static void check_darwin_vfs(void) {
+    // 1. launchd gets PID 1 / PPID 0 only in allow_exec; diagnostic mode keeps fixture_pid=2.
+    const struct trace_options launchd_exec = {.allow_exec = true, .target = &targets[0]};
+    const struct trace_options launchd_diag = {.allow_exec = false, .target = &targets[0]};
+    const struct trace_options bb_exec = {.allow_exec = true, .target = &targets[2]};
+    if (guest_effective_pid(&launchd_exec) != 1 ||
+        guest_effective_ppid(guest_effective_pid(&launchd_exec)) != 0 ||
+        guest_effective_pid(&launchd_diag) != 2 ||
+        guest_effective_ppid(guest_effective_pid(&launchd_diag)) != 1 ||
+        guest_effective_pid(&bb_exec) != targets[2].fixture_pid)
+        fail("guest_effective_pid / guest_effective_ppid mismatch");
+
+    // 2. VFS path resolution, symlink handling, loop/escape/backslash guards, synthetic overlay.
+    struct guest_vfs vfs;
+    guest_vfs_init(&vfs, &g_mock_vfs_ops, NULL);
+    char resolved[DARWIN_VFS_MAX_PATH + 1];
+    uint8_t st[STAT_BYTES];
+    if (guest_vfs_resolve(&vfs, "/sbin/launchd", true, resolved, st) != 0 ||
+        strcmp(resolved, "/sbin/launchd") != 0 ||
+        vfs_u16(st + 4) != 0100755 ||
+        vfs_u64(st + 96) != strlen("MOCK_LAUNCHD_BIN"))
+        fail("VFS stat64 /sbin/launchd failed");
+    if (guest_vfs_resolve(&vfs, "/etc/hosts", true, resolved, st) != 0 ||
+        strcmp(resolved, "/private/etc/hosts") != 0 ||
+        vfs_u64(st + 8) != 15)
+        fail("VFS symlink resolution /etc/hosts failed");
+    if (guest_vfs_resolve(&vfs, "/etc", false, resolved, st) != 0 ||
+        (vfs_u16(st + 4) & 0170000) != 0120000)
+        fail("VFS lstat64 /etc followed symlink");
+    if (guest_vfs_resolve(&vfs, "/etc", true, resolved, st) != 0 ||
+        strcmp(resolved, "/private/etc") != 0 ||
+        (vfs_u16(st + 4) & 0170000) != 0040000)
+        fail("VFS stat64 /etc did not follow symlink");
+    if (guest_vfs_resolve(&vfs, "/escape", true, resolved, st) != 0 ||
+        strcmp(resolved, "/sbin/launchd") != 0)
+        fail("VFS .. clamping failed");
+    if (guest_vfs_resolve(&vfs, "/loopA", true, resolved, st) != DARWIN_ELOOP ||
+        guest_vfs_resolve(&vfs, "/no/such/file", true, resolved, st) != DARWIN_ENOENT ||
+        guest_vfs_resolve(&vfs, "/dev/dtracehelper", true, resolved, st) != DARWIN_ENOENT ||
+        guest_vfs_resolve(&vfs, "/sbin\\launchd", true, resolved, st) != DARWIN_EINVAL ||
+        guest_vfs_resolve(&vfs, "", true, resolved, st) != DARWIN_ENOENT)
+        fail("VFS negative resolution checks failed");
+    if (guest_vfs_resolve(&vfs, "/dev/null", true, resolved, st) != 0 ||
+        guest_vfs_resolve(&vfs, "/dev/zero", true, resolved, st) != 0 ||
+        guest_vfs_resolve(&vfs, "/dev/urandom", true, resolved, st) != 0 ||
+        guest_vfs_resolve(&vfs, "/dev/console", true, resolved, st) != 0 ||
+        guest_vfs_resolve(&vfs, "/var/run", true, resolved, st) != 0 ||
+        strcmp(resolved, "/private/var/run") != 0)
+        fail("VFS synthetic overlay resolution failed");
+
+    // 3. open/pread/lseek/fcntl/close/getdirentries64/EROFS checks.
+    int fd = -1, dup_fd = -1;
+    if (guest_vfs_open(&vfs, "/sbin/launchd", DARWIN_O_WRONLY, &fd) != DARWIN_EROFS ||
+        guest_vfs_open(&vfs, "/sbin/launchd", DARWIN_O_RDWR, &fd) != DARWIN_EROFS ||
+        guest_vfs_open(&vfs, "/sbin/launchd", DARWIN_O_RDONLY | DARWIN_O_TRUNC, &fd) != DARWIN_EROFS ||
+        guest_vfs_open(&vfs, "/newfile", DARWIN_O_RDONLY | DARWIN_O_CREAT, &fd) != DARWIN_EROFS ||
+        guest_vfs_open(&vfs, "/sbin/launchd", DARWIN_O_RDONLY | DARWIN_O_CREAT | DARWIN_O_EXCL, &fd) != DARWIN_EEXIST ||
+        guest_vfs_open(&vfs, "/etc", DARWIN_O_RDONLY | DARWIN_O_NOFOLLOW, &fd) != DARWIN_ELOOP ||
+        guest_vfs_open(&vfs, "/sbin/launchd", DARWIN_O_RDONLY | DARWIN_O_DIRECTORY, &fd) != DARWIN_ENOTDIR)
+        fail("VFS read-only/open flag enforcement failed");
+    if (guest_vfs_open(&vfs, "/sbin/launchd", DARWIN_O_RDONLY | DARWIN_O_CLOEXEC, &fd) != 0 ||
+        fd < DARWIN_VFS_FD_BASE)
+        fail("VFS open /sbin/launchd failed");
+    uint8_t rbuf[64] = {0};
+    size_t got = 0;
+    if (guest_vfs_pread(&vfs, guest_vfs_get_fd(&vfs, fd), 5, rbuf, 7, &got) != 0 ||
+        got != 7 || memcmp(rbuf, "LAUNCHD", 7) != 0 ||
+        guest_vfs_get_fd(&vfs, fd)->offset != 0)
+        fail("VFS pread failed or mutated offset");
+    int64_t pos = -1;
+    if (guest_vfs_lseek(guest_vfs_get_fd(&vfs, fd), 4, 0, &pos) != 0 || pos != 4 ||
+        guest_vfs_lseek(guest_vfs_get_fd(&vfs, fd), 1, 1, &pos) != 0 || pos != 5 ||
+        guest_vfs_lseek(guest_vfs_get_fd(&vfs, fd), -3, 2, &pos) != 0 ||
+        pos != (int64_t)strlen("MOCK_LAUNCHD_BIN") - 3 ||
+        guest_vfs_lseek(guest_vfs_get_fd(&vfs, fd), -1, 0, &pos) != DARWIN_EINVAL)
+        fail("VFS lseek failed");
+    uint64_t fval = 0;
+    char fpath[DARWIN_VFS_MAX_PATH + 1] = {0};
+    bool is_path = false;
+    if (guest_vfs_fcntl(&vfs, fd, DARWIN_F_GETFD, 0, &fval, fpath, &is_path) != 0 ||
+        fval != DARWIN_FD_CLOEXEC ||
+        guest_vfs_fcntl(&vfs, fd, DARWIN_F_SETFD, 0, &fval, fpath, &is_path) != 0 ||
+        guest_vfs_fcntl(&vfs, fd, DARWIN_F_GETFD, 0, &fval, fpath, &is_path) != 0 ||
+        fval != 0 ||
+        guest_vfs_fcntl(&vfs, fd, DARWIN_F_SETFL, DARWIN_O_NONBLOCK, &fval, fpath, &is_path) != 0 ||
+        guest_vfs_fcntl(&vfs, fd, DARWIN_F_GETFL, 0, &fval, fpath, &is_path) != 0 ||
+        (fval & DARWIN_O_NONBLOCK) == 0 ||
+        guest_vfs_fcntl(&vfs, fd, DARWIN_F_GETPATH, 0, &fval, fpath, &is_path) != 0 ||
+        !is_path || strcmp(fpath, "/sbin/launchd") != 0 ||
+        guest_vfs_fcntl(&vfs, fd, DARWIN_F_DUPFD_CLOEXEC, fd + 2, &fval, fpath, &is_path) != 0)
+        fail("VFS fcntl failed");
+    dup_fd = (int)fval;
+    if (dup_fd < fd + 2 || guest_vfs_close(&vfs, dup_fd) != 0 ||
+        guest_vfs_close(&vfs, fd) != 0 ||
+        guest_vfs_close(&vfs, fd) != DARWIN_EBADF)
+        fail("VFS dup/close failed");
+
+    // Synthetic devices: /dev/null, /dev/zero, /dev/urandom, ESPIPE on lseek.
+    int dev_fd = -1;
+    if (guest_vfs_open(&vfs, "/dev/null", DARWIN_O_RDWR, &dev_fd) != 0 ||
+        guest_vfs_pread(&vfs, guest_vfs_get_fd(&vfs, dev_fd), 0, rbuf, 8, &got) != 0 || got != 0 ||
+        guest_vfs_lseek(guest_vfs_get_fd(&vfs, dev_fd), 0, 0, &pos) != DARWIN_ESPIPE ||
+        guest_vfs_close(&vfs, dev_fd) != 0)
+        fail("VFS /dev/null checks failed");
+    memset(rbuf, 0xff, sizeof(rbuf));
+    if (guest_vfs_open(&vfs, "/dev/zero", DARWIN_O_RDONLY, &dev_fd) != 0 ||
+        guest_vfs_pread(&vfs, guest_vfs_get_fd(&vfs, dev_fd), 0, rbuf, 16, &got) != 0 || got != 16)
+        fail("VFS /dev/zero read failed");
+    for (size_t i = 0; i < 16; ++i)
+        if (rbuf[i] != 0) fail("VFS /dev/zero returned non-zero byte");
+    guest_vfs_close(&vfs, dev_fd);
+    if (guest_vfs_open(&vfs, "/dev/urandom", DARWIN_O_WRONLY, &dev_fd) != DARWIN_EROFS ||
+        guest_vfs_open(&vfs, "/dev/urandom", DARWIN_O_RDONLY, &dev_fd) != 0 ||
+        guest_vfs_pread(&vfs, guest_vfs_get_fd(&vfs, dev_fd), 0, rbuf, 16, &got) != 0 || got != 16)
+        fail("VFS /dev/urandom checks failed");
+    guest_vfs_close(&vfs, dev_fd);
+
+    // Directory listing via getdirentries64 + join_at relative open.
+    int dir_fd = -1;
+    if (guest_vfs_open(&vfs, "/sbin", DARWIN_O_RDONLY | DARWIN_O_DIRECTORY, &dir_fd) != 0)
+        fail("VFS open /sbin directory failed");
+    char joined[DARWIN_VFS_MAX_PATH + 1] = "launchd";
+    if (guest_vfs_join_at(&vfs, dir_fd, joined) != 0 || strcmp(joined, "/sbin/launchd") != 0)
+        fail("VFS guest_vfs_join_at failed");
+    uint8_t dbuf[512] = {0};
+    size_t dbytes = 0;
+    uint64_t base_off = 99;
+    if (guest_vfs_getdirentries64(&vfs, guest_vfs_get_fd(&vfs, dir_fd),
+                                  dbuf, sizeof(dbuf), &dbytes, &base_off) != 0 ||
+        base_off != 0 || dbytes == 0)
+        fail("VFS getdirentries64 failed");
+    size_t cursor = 0;
+    unsigned seen = 0;
+    bool saw_launchd = false;
+    while (cursor < dbytes) {
+        uint16_t reclen = vfs_u16(dbuf + cursor + 16);
+        uint16_t namlen = vfs_u16(dbuf + cursor + 18);
+        uint8_t dtype = dbuf[cursor + 20];
+        const char *name = (const char *)(dbuf + cursor + 21);
+        if (reclen == 0 || (reclen & 7u) != 0 || cursor + reclen > dbytes)
+            fail("VFS dirent alignment/bounds invalid");
+        if (seen == 0 && (namlen != 1 || strcmp(name, ".") != 0 || dtype != DARWIN_DT_DIR))
+            fail("VFS dirent '.' mismatch");
+        if (seen == 1 && (namlen != 2 || strcmp(name, "..") != 0 || dtype != DARWIN_DT_DIR))
+            fail("VFS dirent '..' mismatch");
+        if (seen == 2 && (!strcmp(name, "launchd") && dtype == DARWIN_DT_REG &&
+                          vfs_u64(dbuf + cursor) == 11))
+            saw_launchd = true;
+        cursor += reclen;
+        ++seen;
+    }
+    if (!saw_launchd) fail("VFS getdirentries64 missed 'launchd'");
+    guest_vfs_close(&vfs, dir_fd);
+
+    // getattrlist encoding (relative attrreference_t offset + ENOTSUP on unknown bits).
+    if (guest_vfs_resolve(&vfs, "/sbin/launchd", true, resolved, st) != 0)
+        fail("VFS re-resolve /sbin/launchd failed");
+    uint8_t al[24] = {0}, abuf[256] = {0};
+    size_t alen = 0;
+    vfs_put_u16(al + 0, DARWIN_ATTR_BIT_MAP_COUNT);
+    vfs_put_u32(al + 4, UINT32_C(0x80000000) | DARWIN_ATTR_CMN_NAME |
+                        DARWIN_ATTR_CMN_OBJTYPE | DARWIN_ATTR_CMN_OBJID);
+    if (guest_vfs_pack_attrlist(resolved, st, al, abuf, sizeof(abuf), &alen) != 0)
+        fail("VFS pack_attrlist failed");
+    if (vfs_u32(abuf) != alen ||
+        vfs_u32(abuf + 4) != (DARWIN_ATTR_CMN_NAME | DARWIN_ATTR_CMN_OBJTYPE | DARWIN_ATTR_CMN_OBJID))
+        fail("VFS attrlist header mismatch");
+    uint32_t name_rel = vfs_u32(abuf + 24);
+    uint32_t name_len = vfs_u32(abuf + 28);
+    if (name_len != strlen("launchd") + 1 ||
+        strcmp((const char *)(abuf + 24 + name_rel), "launchd") != 0 ||
+        vfs_u32(abuf + 32) != 1u || vfs_u32(abuf + 36) != 11u)
+        fail("VFS attrlist payload mismatch");
+    vfs_put_u32(al + 8, 1u); // unsupported volattr
+    if (guest_vfs_pack_attrlist(resolved, st, al, abuf, sizeof(abuf), &alen) != DARWIN_ENOTSUP)
+        fail("VFS attrlist did not reject unsupported volattr");
+
+    puts("PASS: Darwin read-only VFS (PID 1/PPID 0, stat64/lstat64, symlinks, open/read/pread/lseek/fcntl/dir/attrlist, EROFS)");
+}
+
+static int check_vfs_sock_client(int fd) {
+    struct guest_vfs vfs;
+    guest_vfs_init(&vfs, &g_vfs_sock_ops, &fd);
+    vfs.sock_fd = fd;
+    char resolved[DARWIN_VFS_MAX_PATH + 1] = {0};
+    uint8_t st[STAT_BYTES] = {0};
+    if (guest_vfs_resolve(&vfs, "/etc/hosts", true, resolved, st) != 0 ||
+        strcmp(resolved, "/private/etc/hosts") != 0)
+        fail("sock VFS symlink resolution failed");
+    int gfd = -1;
+    if (guest_vfs_open(&vfs, "/etc/hosts", DARWIN_O_RDONLY, &gfd) != 0)
+        fail("sock VFS open failed");
+    uint8_t buf[64] = {0};
+    size_t got = 0;
+    if (guest_vfs_pread(&vfs, guest_vfs_get_fd(&vfs, gfd), 0, buf, sizeof(buf), &got) != 0 ||
+        got != strlen("127.0.0.1 localhost\n") ||
+        memcmp(buf, "127.0.0.1 localhost\n", got) != 0)
+        fail("sock VFS pread mismatch");
+    guest_vfs_close(&vfs, gfd);
+    char target[DARWIN_VFS_MAX_PATH + 1] = {0};
+    size_t tlen = 0;
+    if (guest_vfs_readlink_raw(&vfs, "/etc", target, &tlen) != 0 ||
+        tlen != strlen("private/etc") || strcmp(target, "private/etc") != 0)
+        fail("sock VFS readlink mismatch");
+    int dfd = -1;
+    if (guest_vfs_open(&vfs, "/private/etc", DARWIN_O_RDONLY | DARWIN_O_DIRECTORY, &dfd) != 0)
+        fail("sock VFS open dir failed");
+    uint8_t dbuf[256] = {0};
+    size_t dbytes = 0;
+    uint64_t base_off = 0;
+    if (guest_vfs_getdirentries64(&vfs, guest_vfs_get_fd(&vfs, dfd),
+                                  dbuf, sizeof(dbuf), &dbytes, &base_off) != 0 || dbytes == 0)
+        fail("sock VFS readdir failed");
+    bool saw_hosts = false;
+    for (size_t off = 0; off < dbytes; ) {
+        uint16_t reclen = vfs_u16(dbuf + off + 16);
+        if (!strcmp((const char *)(dbuf + off + 21), "hosts")) saw_hosts = true;
+        off += reclen;
+    }
+    if (!saw_hosts) fail("sock VFS readdir missed hosts");
+    guest_vfs_close(&vfs, dfd);
+    if (guest_vfs_resolve(&vfs, "/missing", true, resolved, st) != DARWIN_ENOENT ||
+        guest_vfs_resolve(&vfs, "/dev/dtracehelper", true, resolved, st) != DARWIN_ENOENT)
+        fail("sock VFS ENOENT check failed");
+    puts("PASS: C <-> Python VfsSocketServer SOCK_SEQPACKET round-trip");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--test-vfs-sock")) {
+        char *end = NULL;
+        long fd = strtol(argv[2], &end, 10);
+        if (end == argv[2] || *end || fd < 3 || fd > INT32_MAX)
+            fail("invalid --test-vfs-sock fd");
+        return check_vfs_sock_client((int)fd);
+    }
     if (argc != 4) fail("expected launchd, dyld and cache fixture paths");
     page = sysconf(_SC_PAGESIZE);
     struct image launchd = map_macho(argv[1], SYSTEM_MAIN, false, false);
@@ -773,6 +1102,7 @@ int main(int argc, char **argv) {
     check_mig_server();
     check_pending_step_and_bsd_helpers();
     check_darwin_low_va(&dyld, &exec_launchd);
+    check_darwin_vfs();
     // Inspection mode must still strip PROT_EXEC even if allow_exec is passed.
     munmap((void *)exec_launchd.base, exec_launchd.high - exec_launchd.low);
     struct image inspected_exec = map_macho(argv[1], SYSTEM_MAIN, true, true);

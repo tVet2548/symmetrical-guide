@@ -111,6 +111,13 @@ def check_snapshots(probe, paths):
         if ("Launchd LC_MAIN entry=0x100001000 (sealed exec)" not in trace_result.stdout or
                 "Mapped: dyld=1 main=1 cache=3 (sealed-exec)" not in trace_result.stdout):
             raise AssertionError(trace_result)
+        # Reject non-socket fd passed to --vfs-fd.
+        bad_vfs = subprocess.run([probe, "--sealed", "--trace-launchd",
+                                  *map(str, trace_fds), "--vfs-fd", str(mutable)],
+                                 pass_fds=(*trace_fds, mutable), capture_output=True,
+                                 text=True, timeout=10)
+        if bad_vfs.returncode != 1 or "SOCK_SEQPACKET" not in bad_vfs.stderr:
+            raise AssertionError(bad_vfs)
         original = paths[1].read_bytes()
         paths[1].write_bytes(b"replaced after verification")
         result = invoke(fds)
@@ -119,6 +126,94 @@ def check_snapshots(probe, paths):
                 "Launchd LC_MAIN entry=0x100001000 (map only)" not in result.stdout):
             raise AssertionError(result)
     print("PASS: sealed mappings survive source replacement and reject mutable descriptors")
+
+
+def check_vfs_socket(probe, permissions):
+    sv = runpy.run_path(str(Path(__file__).with_name("relict_system_volume.py")))
+    stat64 = sv["STAT64"]
+    dir_entry = sv["VFS_DIR_ENTRY"]
+
+    class MockBackend:
+        def lstat(self, path):
+            if path == "/etc":
+                return 0, stat64.pack(1, 0o120755, 1, 12, 0, 0, 0, *([0] * 8), 11, 0, 4096)
+            if path == "/private":
+                return 0, stat64.pack(1, 0o040755, 2, 13, 0, 0, 0, *([0] * 8), 0, 0, 4096)
+            if path == "/private/etc":
+                return 0, stat64.pack(1, 0o040755, 2, 14, 0, 0, 0, *([0] * 8), 0, 0, 4096)
+            if path == "/private/etc/hosts":
+                return 0, stat64.pack(1, 0o100644, 1, 15, 0, 0, 0, *([0] * 8), 20, 1, 4096)
+            return sv["DARWIN_ENOENT"], b""
+
+        def readlink(self, path):
+            if path == "/etc":
+                return 0, b"private/etc"
+            return sv["DARWIN_ENOENT"], b""
+
+        def read_at(self, path, offset, length):
+            if path != "/private/etc/hosts":
+                return sv["DARWIN_ENOENT"], b""
+            data = b"127.0.0.1 localhost\n"
+            return 0, data[offset:offset + length]
+
+        def readdir(self, path, start_idx, max_count):
+            if path != "/private/etc" or start_idx > 0 or max_count <= 0:
+                return 0, b""
+            return 0, dir_entry.pack(15, 8, 5) + b"hosts"
+
+    backend = MockBackend()
+    # Direct protocol framing & path-validation checks.
+    bad_ver = sv["VFS_REQ_HDR"].pack(99, sv["VFS_OP_LSTAT"], 0, 4) + b"/etc"
+    if sv["VFS_RESP_HDR"].unpack_from(sv["handle_vfs_request"](backend, bad_ver), 0)[1] != sv["DARWIN_EINVAL"]:
+        raise AssertionError("bad VFS protocol version not rejected")
+    dotdot = sv["VFS_REQ_HDR"].pack(sv["VFS_PROTO_VERSION"], sv["VFS_OP_LSTAT"], 0, 11) + b"/../etc/foo"
+    if sv["VFS_RESP_HDR"].unpack_from(sv["handle_vfs_request"](backend, dotdot), 0)[1] != sv["DARWIN_EINVAL"]:
+        raise AssertionError("parent traversal not rejected in VFS RPC")
+    missing = sv["VFS_REQ_HDR"].pack(sv["VFS_PROTO_VERSION"], sv["VFS_OP_LSTAT"], 0, 5) + b"/nope"
+    if sv["VFS_RESP_HDR"].unpack_from(sv["handle_vfs_request"](backend, missing), 0)[1] != sv["DARWIN_ENOENT"]:
+        raise AssertionError("missing path did not return ENOENT in VFS RPC")
+
+    srv = sv["VfsSocketServer"](backend)
+    try:
+        res = subprocess.run([permissions, "--test-vfs-sock", str(srv.client_fd)],
+                             pass_fds=(srv.client_fd,), capture_output=True, text=True, timeout=10)
+        print(res.stdout, end="")
+        if res.returncode != 0 or "PASS: C <-> Python VfsSocketServer SOCK_SEQPACKET round-trip" not in res.stdout:
+            raise AssertionError(f"VFS socket round-trip failed ({res.returncode}): {res.stderr}")
+    finally:
+        srv.close()
+
+    # Verify probe accepts a live SOCK_SEQPACKET --vfs-fd alongside sealed descriptors.
+    provenance = runpy.run_path(str(Path(__file__).with_name("relict-provenance.py")))
+    with ExitStack() as stack:
+        dylinker = provenance["snapshot_bytes"](stack, "dyld", macho(7, 0, 5))
+        launchd_img = provenance["snapshot_bytes"](stack, "launchd", macho(2, 0x100000000, 5,
+                                                   struct.pack("<IIQQ", 0x80000028, 24, 0x1000, 0)))
+        v2_cache = bytearray(3 * PAGE)
+        struct.pack_into("<16s4I", v2_cache, 0, b"dyld_v1   arm64", 248, 3, 0, 0)
+        for i, prot in enumerate((5, 3, 1)):
+            struct.pack_into("<3Q2I", v2_cache, 248 + 32 * i, 0x180000000 + i * PAGE,
+                             PAGE, i * PAGE, prot, prot)
+        struct.pack_into("<QQ", v2_cache, 56, PAGE * 2, 48)
+        struct.pack_into("<6I2Q4H", v2_cache, PAGE * 2, 2, 4096, 40, 4, 48, 0,
+                         0xffff0000000000, 0, 0x4000, 0x4000, 0x4000, 0x4000)
+        v2_fd = provenance["snapshot_bytes"](stack, "dyld_shared_cache_arm64", bytes(v2_cache))
+        v2_meta = bytearray(4 * (1 + 144))
+        v2_meta[2 * 145] = 1
+        struct.pack_into("<Q", v2_meta, 2 * 145 + 1 + 96, len(v2_cache))
+        v2_meta_fd = provenance["snapshot_bytes"](stack, "cache-metadata-v2", bytes(v2_meta))
+        srv2 = sv["VfsSocketServer"](backend)
+        try:
+            fds = (dylinker, launchd_img, v2_fd, v2_meta_fd)
+            r = subprocess.run([probe, "--sealed", "--trace-launchd", *map(str, fds),
+                                "--vfs-fd", str(srv2.client_fd)],
+                               pass_fds=(*fds, srv2.client_fd), capture_output=True,
+                               text=True, timeout=10)
+            if "VFS: verified read-only APFS rootfs socket" not in r.stdout:
+                raise AssertionError(r)
+        finally:
+            srv2.close()
+    print("PASS: probe accepts verified SOCK_SEQPACKET --vfs-fd alongside sealed images")
 
 
 def main():
@@ -263,9 +358,11 @@ def main():
                 "PASS: Mach IPC/MIG server (host_info/stats/version/page_size/clocks/ports/task/sem)",
                 "PASS: pending_step diff checks, sigprocmask rules, VM errno mapping, and bsdthread_register",
                 "PASS: Darwin low-VA placement (ISA_MASK/FAST_DATA_MASK, arena, dyld, stack)",
+                "PASS: Darwin read-only VFS (PID 1/PPID 0, stat64/lstat64, symlinks, open/read/pread/lseek/fcntl/dir/attrlist, EROFS)",
             ):
                 if marker not in perm_result.stdout:
                     raise AssertionError(f"missing {marker!r} in {perm_result.stdout!r}")
+            check_vfs_socket(probe, permissions)
 
 
 if __name__ == "__main__":
