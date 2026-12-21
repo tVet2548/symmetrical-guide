@@ -2,12 +2,12 @@
 
 ## 1. Current Milestone (Live `ubuntu-24.04-arm` Evidence)
 
-Verified sealed trace from `.github/workflows/relict-arm64-trace.yml` (`relict-arm64-trace_c6b85fe3.log`):
+Verified sealed trace from `.github/workflows/relict-arm64-trace.yml` (`relict-arm64-trace_364cdb03.log`):
 
 1. All 5 `15G77` (`D10AP`, iPhone9,1) artifacts passed `BuildManifest` SHA-384, `CodeDirectory`, and sealed `memfd` checks (`dyld`, `launchd` `LC_MAIN=0x10000e824`, `backboardd`, `SpringBoard`, `dyld_shared_cache_arm64`).
 2. `dyld` completed `csops` (`0x24000001`), `issetugid`, `shared_region_check_np`, `stat64` x4, `mach_absolute_time`, `getpid=2`, `PROC_PIDREGIONPATHINFO2`, `open(/dev/dtracehelper) -> ENOENT`, and `thread_self_trap (port=3)`.
-3. Execution crossed into `dyld_shared_cache` at `pc=0x18002ca8c` (`libSystem_initializer`), cleared `cache+0xb17160`/`0xb12fec`/`0xb1302c`/`0xb17180` exclusive locks, and verified live: `task_self_trap (port=1)`, `mach_reply_port (port=4,6,7)`, `mach_vm_map (-15, 32 KiB, kr=0)`, `host_self_trap (port=5)`, `mach_msg (host_info HOST_PRIORITY_INFO, rep=72, kr=0)`, `mach_port_deallocate (port=5, kr=0)`, `sysctl (kern.usrstack64, err=0)`, `thread_self_trap (port=3, send_refs=2)`, and `thread_selfid (tid=1)`.
-4. **Failure diagnosed & fixed:** Immediately after `cache+0x97f53c: set_cthread_self tpidrro=0x1b3523c20`, `pending_step` aborted with `unexpected register change during pending syscall step` (with stdout/stderr interleaved mid-line). `set_cthread_self` was the only trap handler omitting `read_regs()` after `write_regs()`. Added verified writeback readback (logging any non-NZCV kernel `pstate` normalization), structured `pending_step` register diff reporting, `stdout` line buffering + flush on errors, and XNU `sigprocmask` (`48`), `mprotect` (`74`), and anonymous `mmap` (`197`) handlers backed by the non-exec guest VM arena.
+3. Execution crossed into `dyld_shared_cache` at `pc=0x18002ca8c` (`libSystem_initializer`), cleared `cache+0xb17160`/`0xb12fec`/`0xb1302c`/`0xb17180` exclusive locks (`excl=5 linear=22830`), and verified live: `task_self_trap (port=1)`, `mach_reply_port (port=4,6,7)`, `mach_vm_map (-15, 32 KiB, kr=0)`, `host_self_trap (port=5)`, `mach_msg (host_info HOST_PRIORITY_INFO, rep=72, kr=0)`, `mach_port_deallocate (port=5, kr=0)`, `sysctl (kern.usrstack64, err=0)`, `thread_self_trap (port=3, send_refs=2)`, `thread_selfid (tid=1)`, and `set_cthread_self (tpidrro=0x1b3523c20)` with `pstate normalized: 0x1000 -> 0x201000 (xor=0x200000)`.
+4. **Next live syscall surfaced & implemented:** Execution stopped cleanly at `cache+0x97c138` on unhandled BSD syscall `366` (`bsdthread_register`, `start=0x180b1bb0c`, `wq=0x180b1bb04`, `pthsize=0x4000`, `data=0xffbdf510a610/0x28`, `dq=0xa0`, `tsd=0`). Added spec-accurate `guest_bsdthread_register_apply()` (once-per-process `EINVAL`, alignment/size/bounds checks, `exec_region_name()` text verification, and raw hex dump of the 40-byte `_pthread_registration_data` struct), returning `rv=0` without fabricating unverified `PTHREAD_FEATURE_*` bitmask constants.
 
 ## 2. Design Philosophy: Inspired by `tiann/iDroid`, Original to Relict
 

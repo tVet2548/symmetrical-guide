@@ -452,6 +452,9 @@ enum {
     DARWIN_SIG_UNBLOCK = 2,
     DARWIN_SIG_SETMASK = 3,
     DARWIN_SIGCANTMASK = (1u << 8) | (1u << 16), // SIGKILL (9), SIGSTOP (17)
+    DARWIN_PTHREAD_SIZE_MAX = 1024u * 1024u,
+    DARWIN_PTHREAD_REG_DATA_MAX = 256u,
+    DARWIN_PTHREAD_OFFSET_MAX = 1024u * 1024u,
     GUEST_VM_ARENA_SIZE = 64 * 1024 * 1024,
     GUEST_VM_MAX_REGIONS = 256,
     DARWIN_MAX_BOOTSTRAP_REPLY_PORTS = 256,
@@ -869,6 +872,76 @@ static int guest_sigprocmask_apply(uint32_t *cur_mask, int how, bool has_new,
     default:
         return DARWIN_EINVAL;
     }
+}
+
+struct guest_pthread_state {
+    bool registered;
+    uint64_t threadstart;
+    uint64_t wqthread;
+    uint32_t pthread_size;
+    uint32_t dispatchqueue_offset;
+    uint32_t tsd_offset;
+    uint64_t reg_version;
+    uint64_t reg_dispatchqueue_offset;
+    uint64_t reg_main_qos;
+    uint32_t reg_tsd_offset;
+    uint32_t reg_return_to_kernel_offset;
+    uint32_t reg_mach_thread_self_offset;
+};
+
+static uint32_t reg_get_u32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static uint64_t reg_get_u64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+// XNU 4570.71.2 bsdthread_register (syscall 366):
+//   (threadstart, wqthread, pthsize, data, data_size, dispatchqueue_offset, tsd_offset)
+// Enforces once-per-process registration, ARM64 instruction alignment, and bounded
+// offsets/data_size. Returns rv=0 without fabricating unverified PTHREAD_FEATURE_* bits
+// and leaves data->main_qos untouched (THREAD_QOS_UNSPECIFIED).
+static int guest_bsdthread_register_apply(struct guest_pthread_state *st,
+                                          uint64_t threadstart, uint64_t wqthread,
+                                          uint32_t pthsize, const uint8_t *reg_data,
+                                          uint64_t data_size, uint32_t dispatchqueue_offset,
+                                          uint32_t tsd_offset, uint64_t *out_features) {
+    if (!st) return DARWIN_EINVAL;
+    if (out_features) *out_features = 0;
+    if (st->registered) return DARWIN_EINVAL;
+    if (!threadstart || !wqthread || ((threadstart | wqthread) & 3u)) return DARWIN_EINVAL;
+    if (!pthsize || (pthsize & 15u) || pthsize > DARWIN_PTHREAD_SIZE_MAX) return DARWIN_EINVAL;
+    if (dispatchqueue_offset > DARWIN_PTHREAD_OFFSET_MAX ||
+        tsd_offset > DARWIN_PTHREAD_OFFSET_MAX)
+        return DARWIN_EINVAL;
+    if (!reg_data) {
+        if (data_size) return DARWIN_EINVAL;
+    } else if (data_size < 8 || data_size > DARWIN_PTHREAD_REG_DATA_MAX || (data_size & 3u)) {
+        return DARWIN_EINVAL;
+    }
+    struct guest_pthread_state next = {
+        .registered = true,
+        .threadstart = threadstart,
+        .wqthread = wqthread,
+        .pthread_size = pthsize,
+        .dispatchqueue_offset = dispatchqueue_offset,
+        .tsd_offset = tsd_offset,
+    };
+    if (reg_data) {
+        if (data_size >= 8)  next.reg_version = reg_get_u64(reg_data + 0x00);
+        if (data_size >= 16) next.reg_dispatchqueue_offset = reg_get_u64(reg_data + 0x08);
+        if (data_size >= 24) next.reg_main_qos = reg_get_u64(reg_data + 0x10);
+        if (data_size >= 28) next.reg_tsd_offset = reg_get_u32(reg_data + 0x18);
+        if (data_size >= 32) next.reg_return_to_kernel_offset = reg_get_u32(reg_data + 0x1c);
+        if (data_size >= 36) next.reg_mach_thread_self_offset = reg_get_u32(reg_data + 0x20);
+    }
+    *st = next;
+    return 0;
 }
 
 static uint32_t mig_get_u32(const uint8_t *p) {
@@ -1869,6 +1942,7 @@ static void describe_next_message(pid_t child, struct user_pt_regs r, uint32_t r
 struct guest_thread {
     uint64_t tpidrro;
     uint32_t port, send_refs, sigmask;
+    struct guest_pthread_state pthread;
 };
 
 static void set_thread_pointer(struct guest_thread *thread, struct user_pt_regs r) {
@@ -2127,7 +2201,7 @@ struct trap_counts {
     unsigned vm_map, vm_alloc, vm_dealloc, vm_protect, mmap_anon, mprotect_anon, madvise, gettimeofday;
     unsigned abs_time, cont_time, timebase, platform_set, platform_get;
     unsigned getpid, getppid, getuid, geteuid, getgid, getegid, sigprocmask;
-    unsigned issetugid, thread_selfid, csops, sysctl, sysctl_miss, getentropy;
+    unsigned issetugid, bsdthread_register, thread_selfid, csops, sysctl, sysctl_miss, getentropy;
     unsigned shared_region, reply_ports_issued, excl_runs, linear_blocks, total;
 };
 
@@ -2333,7 +2407,7 @@ static void print_trap_summary(const struct trap_counts *c) {
            "thread_self=%u port_alloc=%u port_mod=%u port_dealloc=%u mach_msg=%u sem=%u "
            "vm=%u/%u/%u/%u mmap=%u mprotect=%u madvise=%u gettimeofday=%u "
            "abs_time=%u cont_time=%u timebase=%u platform=%u/%u "
-           "pid=%u/%u uid=%u/%u gid=%u/%u sigprocmask=%u issetugid=%u thread_selfid=%u csops=%u "
+           "pid=%u/%u uid=%u/%u gid=%u/%u sigprocmask=%u issetugid=%u bsdthread_reg=%u thread_selfid=%u csops=%u "
            "sysctl=%u (miss=%u) getentropy=%u shared_region=%u excl=%u linear=%u\n",
            c->total, c->task_self, c->reply_port, c->host_self, c->thread_self,
            c->port_alloc, c->port_mod, c->port_dealloc, c->mach_msg, c->sem_signal,
@@ -2341,7 +2415,8 @@ static void print_trap_summary(const struct trap_counts *c) {
            c->mprotect_anon, c->madvise, c->gettimeofday,
            c->abs_time, c->cont_time, c->timebase, c->platform_set, c->platform_get,
            c->getpid, c->getppid, c->getuid, c->geteuid, c->getgid, c->getegid,
-           c->sigprocmask, c->issetugid, c->thread_selfid, c->csops, c->sysctl, c->sysctl_miss,
+           c->sigprocmask, c->issetugid, c->bsdthread_register, c->thread_selfid,
+           c->csops, c->sysctl, c->sysctl_miss,
            c->getentropy, c->shared_region, c->excl_runs, c->linear_blocks);
 }
 
@@ -2391,7 +2466,7 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
     uint64_t orig_args[8];
     for (unsigned i = 0; i < 8; ++i) orig_args[i] = r->regs[i];
     struct darwin_call call = decode_darwin_call(r->regs[16], orig_args);
-    char detail[192] = {0};
+    char detail[256] = {0};
 
     if (call.kind == CALL_PLATFORM) {
         if ((uint32_t)call.num == 2) {
@@ -2979,6 +3054,46 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         reply_bsd(child, r, 0, 0, 0);
         log_trap_action(counts->issetugid, region, off, "issetugid", "sugid=0");
         return true;
+    case 366: {
+        uint64_t threadstart = call.args[0], wqthread = call.args[1];
+        uint32_t pthsize = (uint32_t)call.args[2];
+        uint64_t data_ptr = call.args[3], data_size = call.args[4];
+        uint32_t dq_off = (uint32_t)call.args[5], tsd_off = (uint32_t)call.args[6];
+        uint8_t reg_data[DARWIN_PTHREAD_REG_DATA_MAX] = {0};
+        uint64_t features = 0;
+        int err = 0;
+        if (!exec_region_name(threadstart, 4, dyld, opts->cache, opts->system_main,
+                              opts->target, NULL) ||
+            !exec_region_name(wqthread, 4, dyld, opts->cache, opts->system_main,
+                              opts->target, NULL)) {
+            err = DARWIN_EINVAL;
+        } else if (data_ptr) {
+            if (data_size > sizeof(reg_data))
+                err = DARWIN_EINVAL;
+            else if (data_size && !guest_copyin(child, opts, dyld, data_ptr,
+                                                reg_data, (size_t)data_size))
+                err = DARWIN_EFAULT;
+        }
+        if (!err && data_ptr && data_size) {
+            printf("bsdthread_register data (%" PRIu64 " bytes):", data_size);
+            for (uint64_t i = 0; i < data_size; ++i) printf(" %02x", reg_data[i]);
+            putchar('\n');
+        }
+        if (!err)
+            err = guest_bsdthread_register_apply(&thread->pthread, threadstart, wqthread,
+                                                 pthsize, data_ptr ? reg_data : NULL,
+                                                 data_size, dq_off, tsd_off, &features);
+        reply_bsd(child, r, err, features, 0);
+        ++counts->bsdthread_register;
+        snprintf(detail, sizeof(detail),
+                 "start=%#" PRIx64 " wq=%#" PRIx64 " size=%#x dq=%#x tsd=%#x "
+                 "data=%#" PRIx64 "/%" PRIu64 " ver=%#" PRIx64 " retk=%#x mts=%#x rv=%#" PRIx64 " err=%d",
+                 threadstart, wqthread, pthsize, dq_off, tsd_off, data_ptr, data_size,
+                 thread->pthread.reg_version, thread->pthread.reg_return_to_kernel_offset,
+                 thread->pthread.reg_mach_thread_self_offset, features, err);
+        log_trap_action(counts->bsdthread_register, region, off, "bsdthread_register", detail);
+        return true;
+    }
     case 372:
         ++counts->thread_selfid;
         reply_bsd(child, r, 0, 1, 0);

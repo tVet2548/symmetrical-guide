@@ -613,7 +613,56 @@ static void check_pending_step_and_bsd_helpers(void) {
     c = decode_darwin_call(197, bsd_args);
     if (c.kind != CALL_BSD || c.num != 197) fail("mmap decode");
 
-    puts("PASS: pending_step diff checks, sigprocmask rules, and VM errno mapping");
+    // Live 15G77 bsdthread_register (366) replay and validation.
+    uint64_t bsdreg_args[8] = {
+        0x180b1bb0cULL, 0x180b1bb04ULL, 0x4000ULL, 0xffbdf510a610ULL,
+        0x28ULL, 0xa0ULL, 0x0ULL, 0x0ULL,
+    };
+    c = decode_darwin_call(366, bsdreg_args);
+    if (c.kind != CALL_BSD || c.num != 366 || c.args[0] != 0x180b1bb0cULL ||
+        c.args[1] != 0x180b1bb04ULL || c.args[2] != 0x4000ULL ||
+        c.args[4] != 0x28ULL || c.args[5] != 0xa0ULL)
+        fail("bsdthread_register decode");
+    uint8_t reg_buf[0x28] = {0};
+    uint64_t ver = 0x28, dq_field = 0xa0, main_qos = 0;
+    uint32_t tsd_field = 0x1c0, retk = 0x28, mts = 0x18;
+    memcpy(reg_buf + 0x00, &ver, sizeof(ver));
+    memcpy(reg_buf + 0x08, &dq_field, sizeof(dq_field));
+    memcpy(reg_buf + 0x10, &main_qos, sizeof(main_qos));
+    memcpy(reg_buf + 0x18, &tsd_field, sizeof(tsd_field));
+    memcpy(reg_buf + 0x1c, &retk, sizeof(retk));
+    memcpy(reg_buf + 0x20, &mts, sizeof(mts));
+    struct guest_pthread_state pst = {0};
+    uint64_t features = UINT64_MAX;
+    if (guest_bsdthread_register_apply(&pst, 0, 0x180b1bb04ULL, 0x4000, reg_buf, 0x28,
+                                       0xa0, 0, &features) != DARWIN_EINVAL ||
+        guest_bsdthread_register_apply(&pst, 0x180b1bb0eULL, 0x180b1bb04ULL, 0x4000, reg_buf, 0x28,
+                                       0xa0, 0, &features) != DARWIN_EINVAL ||
+        guest_bsdthread_register_apply(&pst, 0x180b1bb0cULL, 0x180b1bb04ULL, 0x4001, reg_buf, 0x28,
+                                       0xa0, 0, &features) != DARWIN_EINVAL ||
+        guest_bsdthread_register_apply(&pst, 0x180b1bb0cULL, 0x180b1bb04ULL, 0x4000, NULL, 0x28,
+                                       0xa0, 0, &features) != DARWIN_EINVAL ||
+        guest_bsdthread_register_apply(&pst, 0x180b1bb0cULL, 0x180b1bb04ULL, 0x4000, reg_buf, 4,
+                                       0xa0, 0, &features) != DARWIN_EINVAL ||
+        guest_bsdthread_register_apply(&pst, 0x180b1bb0cULL, 0x180b1bb04ULL, 0x4000, reg_buf,
+                                       DARWIN_PTHREAD_REG_DATA_MAX + 4, 0xa0, 0, &features) != DARWIN_EINVAL ||
+        pst.registered)
+        fail("bsdthread_register invalid arguments not rejected");
+    if (guest_bsdthread_register_apply(&pst, 0x180b1bb0cULL, 0x180b1bb04ULL, 0x4000,
+                                       reg_buf, 0x28, 0xa0, 0, &features) != 0 ||
+        !pst.registered || features != 0 ||
+        pst.threadstart != 0x180b1bb0cULL || pst.wqthread != 0x180b1bb04ULL ||
+        pst.pthread_size != 0x4000 || pst.dispatchqueue_offset != 0xa0 ||
+        pst.tsd_offset != 0 || pst.reg_version != 0x28 ||
+        pst.reg_dispatchqueue_offset != 0xa0 || pst.reg_main_qos != 0 ||
+        pst.reg_tsd_offset != 0x1c0 || pst.reg_return_to_kernel_offset != 0x28 ||
+        pst.reg_mach_thread_self_offset != 0x18)
+        fail("bsdthread_register valid 15G77 replay failed");
+    if (guest_bsdthread_register_apply(&pst, 0x180b1bb0cULL, 0x180b1bb04ULL, 0x4000,
+                                       reg_buf, 0x28, 0xa0, 0, &features) != DARWIN_EINVAL)
+        fail("bsdthread_register duplicate registration not rejected");
+
+    puts("PASS: pending_step diff checks, sigprocmask rules, VM errno mapping, and bsdthread_register");
 }
 
 int main(int argc, char **argv) {
