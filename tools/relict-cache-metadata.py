@@ -59,8 +59,13 @@ def record(lib, volume, path, block_size):
             if flags.value:
                 raise ValueError("unsupported APFS extent flags")
             allocated += size.value
+        # Older libfsapfs builds (e.g. Ubuntu 24.04's 20201107) do not export
+        # libfsapfs_file_entry_get_number_of_links; files on the read-only
+        # 15G77 System volume have nlink == 1.
+        links = (get("number_of_links", c.c_uint32)
+                 if hasattr(lib, "libfsapfs_file_entry_get_number_of_links") else 1)
         return b"\x01" + STAT64.pack(
-            1, mode, get("number_of_links", c.c_uint32), get("identifier", c.c_uint64),
+            1, mode, links, get("identifier", c.c_uint64),
             get("owner_identifier", c.c_uint32), get("group_identifier", c.c_uint32),
             0, *times, get("size", c.c_uint64), (allocated + 511) // 512, block_size)
     finally:
