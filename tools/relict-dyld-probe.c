@@ -2345,6 +2345,20 @@ static void print_trap_summary(const struct trap_counts *c) {
            c->getentropy, c->shared_region, c->excl_runs, c->linear_blocks);
 }
 
+// Linux arm64 defines user_pt_regs.regs as __u64 (unsigned long long), which
+// is distinct from uint64_t (unsigned long) under LP64 glibc. Copy cleanly.
+static bool check_pt_regs_step(uint64_t exp_pc, const struct user_pt_regs *exp,
+                               const struct user_pt_regs *act,
+                               struct pending_step_diff *out) {
+    uint64_t exp_regs[31], act_regs[31];
+    for (unsigned i = 0; i < 31; ++i) {
+        exp_regs[i] = exp->regs[i];
+        act_regs[i] = act->regs[i];
+    }
+    return check_pending_step_regs(exp_pc, exp->sp, exp->pstate, exp_regs,
+                                   act->pc, act->sp, act->pstate, act_regs, out);
+}
+
 static void print_reg_diff(const char *label, const struct user_pt_regs *exp,
                            uint64_t exp_pc, const struct user_pt_regs *act,
                            const struct pending_step_diff *d) {
@@ -2386,8 +2400,7 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
             write_regs(child, r);
             struct user_pt_regs back = read_regs(child);
             struct pending_step_diff d = {0};
-            check_pending_step_regs(r->pc, r->sp, r->pstate, r->regs,
-                                    back.pc, back.sp, back.pstate, back.regs, &d);
+            check_pt_regs_step(r->pc, r, &back, &d);
             if (d.pc_changed || d.sp_changed || d.regs_mask ||
                 (d.pstate_xor & UINT64_C(0xf0000000))) {
                 print_reg_diff("set_cthread_self writeback mismatch", r, r->pc, &back, &d);
@@ -3146,9 +3159,7 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                 stop_info(child).si_code == SI_USER) {
                 struct user_pt_regs pending = read_regs(child);
                 struct pending_step_diff d = {0};
-                if (!check_pending_step_regs(previous_pc, r.sp, r.pstate, r.regs,
-                                             pending.pc, pending.sp, pending.pstate,
-                                             pending.regs, &d)) {
+                if (!check_pt_regs_step(previous_pc, &r, &pending, &d)) {
                     print_reg_diff("Pending step mismatch", &r, previous_pc, &pending, &d);
                     fail("unexpected register change during pending syscall step");
                 }
