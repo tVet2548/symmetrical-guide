@@ -2419,13 +2419,16 @@ static struct darwin_call decode_darwin_call(uint64_t x16, const uint64_t regs[8
     return call;
 }
 
-#define MAX_EXCL_EXITS 4
+#define MAX_EXCL_EXITS 8
 #define MAX_EXCL_INSNS 16
+#define MAX_EXCL_SPAN 64
+#define MAX_EXCL_ARM_INSNS 24
 
 struct excl_plan {
     uintptr_t exits[MAX_EXCL_EXITS];
     unsigned count;
     unsigned len_insns;
+    unsigned inlined_arms;
     bool has_retry;
 };
 
@@ -2434,13 +2437,33 @@ static int64_t a64_sign_ext(uint32_t val, unsigned bits) {
     return (int64_t)(int32_t)((val ^ sign) - sign);
 }
 
-static bool a64_add_exit(struct excl_plan *plan, uintptr_t base_pc, uintptr_t target) {
+static bool a64_add_exit_cap(struct excl_plan *plan, uintptr_t base_pc,
+                             uintptr_t target, unsigned max_exits) {
     if (target == base_pc || (target & 3)) return false;
     for (unsigned i = 0; i < plan->count; ++i) {
         if (plan->exits[i] == target) return true;
     }
-    if (plan->count >= MAX_EXCL_EXITS) return false;
+    if (plan->count >= max_exits || plan->count >= MAX_EXCL_EXITS) return false;
     plan->exits[plan->count++] = target;
+    return true;
+}
+
+static bool a64_is_ldxr(uint32_t op) {
+    // Bit 23 (o2) == 0 excludes non-exclusive LDAR/LDAPR.
+    return (op & UINT32_C(0x3fc00000)) == UINT32_C(0x08400000);
+}
+
+static bool a64_is_stxr(uint32_t op) {
+    // Bit 23 (o2) == 0 excludes non-exclusive STLR.
+    return (op & UINT32_C(0x3fc00000)) == UINT32_C(0x08000000);
+}
+
+static bool a64_insn_at(const uint32_t *insns, size_t avail,
+                        uintptr_t base_pc, uintptr_t pc, uint32_t *op) {
+    if ((pc & 3) || pc < base_pc) return false;
+    size_t idx = (pc - base_pc) / 4;
+    if (idx >= avail) return false;
+    *op = insns[idx];
     return true;
 }
 
@@ -2481,33 +2504,116 @@ static bool a64_safe_excl_sys(uint32_t op) {
            (op & UINT32_C(0xfffff0ff)) == UINT32_C(0xd50330df);   // ISB
 }
 
+struct excl_pending {
+    uintptr_t from_pc;
+    uintptr_t target;
+    bool is_branch;
+};
+
+// Check whether a forward conditional target inside the fetch window is an
+// internal store-exclusive arm (either running its own STXR + retry/exit or
+// rejoining the main block between the branch and main_stxr_pc). Keeping that
+// arm inside the atomic HW-breakpoint window preserves the CPU's exclusive
+// monitor across diamond LDXR..B.cond..STXR..CBNZ sequences.
+static bool a64_try_trace_arm(const uint32_t *insns, size_t avail,
+                              uintptr_t base_pc, uintptr_t from_pc,
+                              uintptr_t arm_pc, uintptr_t main_stxr_pc,
+                              uintptr_t *extra_exits, unsigned extra_cap,
+                              unsigned *extra_count, bool *arm_has_retry) {
+    if (arm_pc <= base_pc || (arm_pc & 3)) return false;
+    bool local_stxr = false;
+    unsigned local_n = 0;
+    uintptr_t local_exits[MAX_EXCL_EXITS * 2];
+
+    for (unsigned step = 0; step < MAX_EXCL_ARM_INSNS; ++step) {
+        uintptr_t cur_pc = arm_pc + (uintptr_t)step * 4;
+        uint32_t op = 0;
+        if (!a64_insn_at(insns, avail, base_pc, cur_pc, &op)) return false;
+        if (a64_is_ldxr(op)) return false; // nested exclusive: do not merge
+        if (a64_is_stxr(op)) {
+            local_stxr = true;
+            continue;
+        }
+        uintptr_t target = 0;
+        bool conditional = false;
+        if (a64_decode_branch(op, cur_pc, &target, &conditional)) {
+            if (target == base_pc) {
+                if (!local_stxr) return false;
+                *arm_has_retry = true;
+                if (conditional) {
+                    if (local_n >= MAX_EXCL_EXITS * 2) return false;
+                    local_exits[local_n++] = cur_pc + 4;
+                }
+                if (*extra_count + local_n > extra_cap) return false;
+                for (unsigned i = 0; i < local_n; ++i)
+                    extra_exits[(*extra_count)++] = local_exits[i];
+                return true;
+            }
+            // Rejoin main block strictly forward toward main_stxr_pc.
+            if (!conditional && target > from_pc && target <= main_stxr_pc) {
+                if (*extra_count + local_n > extra_cap) return false;
+                for (unsigned i = 0; i < local_n; ++i)
+                    extra_exits[(*extra_count)++] = local_exits[i];
+                return true;
+            }
+            if (target < cur_pc) return false; // unknown backward branch
+            if (!conditional) {
+                if (!local_stxr) return false;
+                if (local_n >= MAX_EXCL_EXITS * 2) return false;
+                local_exits[local_n++] = target;
+                if (*extra_count + local_n > extra_cap) return false;
+                for (unsigned i = 0; i < local_n; ++i)
+                    extra_exits[(*extra_count)++] = local_exits[i];
+                return true;
+            }
+            if (local_n >= MAX_EXCL_EXITS * 2) return false;
+            local_exits[local_n++] = target;
+            continue;
+        }
+        if ((op & UINT32_C(0x1c000000)) == UINT32_C(0x14000000)) {
+            if (a64_safe_excl_sys(op)) continue;
+            if (!local_stxr) return false;
+            if (local_n >= MAX_EXCL_EXITS * 2) return false;
+            local_exits[local_n++] = cur_pc;
+            if (*extra_count + local_n > extra_cap) return false;
+            for (unsigned i = 0; i < local_n; ++i)
+                extra_exits[(*extra_count)++] = local_exits[i];
+            return true;
+        }
+    }
+    return false;
+}
+
 // Decode a bounded A64 load-exclusive/store-exclusive block (either a
-// self-contained LDXR..STXR..retry loop or a single-attempt LDXR..STXR ending
-// before the next branch/call/return/system op) without modifying guest text.
-static bool decode_exclusive_sequence(const uint32_t *insns, size_t avail,
-                                      uintptr_t base_pc, const struct image *image,
-                                      struct excl_plan *out) {
-    if (!insns || !avail || !image || !out || (base_pc & 3)) return false;
-    // Bit 23 (o2) == 0 excludes non-exclusive LDAR/LDAPR/STLR.
-    if ((insns[0] & UINT32_C(0x3fc00000)) != UINT32_C(0x08400000)) return false;
+// self-contained LDXR..STXR..retry loop, a diamond LDXR..B.cond..STXR..retry
+// sequence, or a single-attempt LDXR..STXR ending before the next branch,
+// call, return, or system op) without modifying guest text.
+static bool decode_exclusive_sequence_ex(const uint32_t *insns, size_t avail,
+                                         uintptr_t base_pc, const struct image *image,
+                                         unsigned max_exits, struct excl_plan *out) {
+    if (!insns || !avail || !image || !out || (base_pc & 3) || !max_exits) return false;
+    if (max_exits > MAX_EXCL_EXITS) max_exits = MAX_EXCL_EXITS;
+    if (!a64_is_ldxr(insns[0])) return false;
+
     size_t limit = avail < MAX_EXCL_INSNS ? avail : MAX_EXCL_INSNS;
-    uintptr_t pending[MAX_EXCL_EXITS * 2];
+    struct excl_pending pending[MAX_EXCL_EXITS * 4];
     unsigned n_pending = 0;
     bool saw_stxr = false, finished = false, has_retry = false;
-    uintptr_t end_pc = 0;
+    uintptr_t end_pc = 0, main_stxr_pc = 0;
 
     for (size_t i = 0; i < limit; ++i) {
         uint32_t op = insns[i];
         uintptr_t cur_pc = base_pc + i * 4;
-        if ((op & UINT32_C(0x3fc00000)) == UINT32_C(0x08000000)) {
+        if (a64_is_stxr(op)) {
             saw_stxr = true;
+            main_stxr_pc = cur_pc;
             continue;
         }
-        if ((op & UINT32_C(0x3fc00000)) == UINT32_C(0x08400000)) {
+        if (a64_is_ldxr(op)) {
             if (saw_stxr) {
                 end_pc = cur_pc;
-                if (n_pending >= MAX_EXCL_EXITS * 2) return false;
-                pending[n_pending++] = end_pc;
+                if (n_pending >= MAX_EXCL_EXITS * 4) return false;
+                pending[n_pending++] = (struct excl_pending){cur_pc, end_pc, false};
                 finished = true;
                 break;
             }
@@ -2521,8 +2627,8 @@ static bool decode_exclusive_sequence(const uint32_t *insns, size_t avail,
                     has_retry = true;
                     end_pc = cur_pc + 4;
                     if (conditional) {
-                        if (n_pending >= MAX_EXCL_EXITS * 2) return false;
-                        pending[n_pending++] = end_pc;
+                        if (n_pending >= MAX_EXCL_EXITS * 4) return false;
+                        pending[n_pending++] = (struct excl_pending){cur_pc, end_pc, false};
                     }
                     finished = true;
                     break;
@@ -2530,22 +2636,22 @@ static bool decode_exclusive_sequence(const uint32_t *insns, size_t avail,
                 return false;
             }
             if (saw_stxr && !conditional) {
-                if (n_pending >= MAX_EXCL_EXITS * 2) return false;
-                pending[n_pending++] = target;
+                if (n_pending >= MAX_EXCL_EXITS * 4) return false;
+                pending[n_pending++] = (struct excl_pending){cur_pc, target, true};
                 end_pc = cur_pc + 4;
                 finished = true;
                 break;
             }
-            if (!conditional || n_pending >= MAX_EXCL_EXITS * 2) return false;
-            pending[n_pending++] = target;
+            if (!conditional || n_pending >= MAX_EXCL_EXITS * 4) return false;
+            pending[n_pending++] = (struct excl_pending){cur_pc, target, true};
             continue;
         }
         if ((op & UINT32_C(0x1c000000)) == UINT32_C(0x14000000)) {
             if (a64_safe_excl_sys(op)) continue;
             if (saw_stxr) {
                 end_pc = cur_pc;
-                if (n_pending >= MAX_EXCL_EXITS * 2) return false;
-                pending[n_pending++] = end_pc;
+                if (n_pending >= MAX_EXCL_EXITS * 4) return false;
+                pending[n_pending++] = (struct excl_pending){cur_pc, end_pc, false};
                 finished = true;
                 break;
             }
@@ -2557,15 +2663,42 @@ static bool decode_exclusive_sequence(const uint32_t *insns, size_t avail,
     struct excl_plan plan = {0};
     plan.len_insns = (unsigned)((end_pc - base_pc) / 4);
     plan.has_retry = has_retry;
+
+    uintptr_t extra[MAX_EXCL_EXITS * 4];
+    unsigned n_extra = 0;
+
     for (unsigned i = 0; i < n_pending; ++i) {
-        uintptr_t t = pending[i];
+        uintptr_t t = pending[i].target;
+        if (t > base_pc && t < end_pc) continue;
+        // Inline forward branch arms that run STXR + retry or rejoin main_stxr_pc.
+        if (pending[i].is_branch && t >= end_pc && t < base_pc + MAX_EXCL_SPAN * 4) {
+            bool arm_retry = false;
+            if (a64_try_trace_arm(insns, avail, base_pc, pending[i].from_pc, t,
+                                  main_stxr_pc, extra, MAX_EXCL_EXITS * 4,
+                                  &n_extra, &arm_retry)) {
+                ++plan.inlined_arms;
+                if (arm_retry) plan.has_retry = true;
+                continue;
+            }
+        }
+        if (!exec_contains(*image, t, 4)) return false;
+        if (!a64_add_exit_cap(&plan, base_pc, t, max_exits)) return false;
+    }
+    for (unsigned i = 0; i < n_extra; ++i) {
+        uintptr_t t = extra[i];
         if (t > base_pc && t < end_pc) continue;
         if (!exec_contains(*image, t, 4)) return false;
-        if (!a64_add_exit(&plan, base_pc, t)) return false;
+        if (!a64_add_exit_cap(&plan, base_pc, t, max_exits)) return false;
     }
     if (!plan.count) return false;
     *out = plan;
     return true;
+}
+
+static bool decode_exclusive_sequence(const uint32_t *insns, size_t avail,
+                                      uintptr_t base_pc, const struct image *image,
+                                      struct excl_plan *out) {
+    return decode_exclusive_sequence_ex(insns, avail, base_pc, image, MAX_EXCL_EXITS, out);
 }
 #endif
 
@@ -2928,8 +3061,20 @@ static bool known_lookup(struct image dyld) {
     return fingerprint == UINT64_C(0x7f0ed47775203eff);
 }
 
+static unsigned get_hw_bp_count(pid_t child) {
+    struct user_hwdebug_state state = {0};
+    struct iovec io = {&state, sizeof(state)};
+    if (ptrace(PTRACE_GETREGSET, child, NT_ARM_HW_BREAK, &io) < 0)
+        return 4u;
+    unsigned count = state.dbg_info & 0xffu;
+    if (count < 1u) count = 4u;
+    if (count > MAX_EXCL_EXITS) count = MAX_EXCL_EXITS;
+    return count;
+}
+
 static void run_to_exits(pid_t child, struct user_pt_regs *r,
                          const uintptr_t *exits, unsigned stops) {
+    if (!stops || stops > MAX_EXCL_EXITS) fail("invalid hardware breakpoint count");
     struct user_hwdebug_state state = {0};
     struct iovec io = {&state, 8 + stops * sizeof(state.dbg_regs[0])};
     // Linux arm64 encode_ctrl_reg: four bytes, execute, EL0, enabled.
@@ -3105,26 +3250,54 @@ static void reserve_guest_vm_arena(struct guest_vm_arena *vm) {
            vm->base, vm->end, (unsigned)(span / (1024u * 1024u)));
 }
 
+static unsigned g_hw_bp_slots = 0;
+static uintptr_t g_declined_ldxr[4] = {0};
+static unsigned g_declined_ldxr_count = 0;
+
+static void log_declined_ldxr(const struct image *image, const char *region,
+                              uintptr_t region_base, uintptr_t pc,
+                              const uint32_t *insns, size_t avail) {
+    (void)image;
+    for (unsigned i = 0; i < g_declined_ldxr_count; ++i)
+        if (g_declined_ldxr[i] == pc) return;
+    if (g_declined_ldxr_count >= 4) return;
+    g_declined_ldxr[g_declined_ldxr_count++] = pc;
+    printf("Declined exclusive at %s+%#" PRIx64 " (hw_bp=%u avail=%zu):",
+           region, (uint64_t)(pc - region_base), g_hw_bp_slots, avail);
+    for (size_t i = 0; i < avail && i < 16; ++i)
+        printf(" %08" PRIx32, insns[i]);
+    putchar('\n');
+}
+
 static bool run_exclusive_sequence(pid_t child, const struct image *image,
                                    const char *region, uintptr_t region_base,
                                    struct user_pt_regs *r, struct trap_counts *counts) {
     uintptr_t pc = r->pc;
     if (!image || (pc & 3) || !exec_contains(*image, pc, 8)) return false;
-    uint32_t insns[MAX_EXCL_INSNS];
+    uint32_t first = u32((const uint8_t *)pc);
+    if (!a64_is_ldxr(first)) return false;
+    if (!g_hw_bp_slots) {
+        g_hw_bp_slots = get_hw_bp_count(child);
+        printf("Hardware execution breakpoints: %u\n", g_hw_bp_slots);
+    }
+    uint32_t insns[MAX_EXCL_SPAN];
     size_t avail = 0;
-    while (avail < MAX_EXCL_INSNS && exec_contains(*image, pc + avail * 4, 4)) {
+    while (avail < MAX_EXCL_SPAN && exec_contains(*image, pc + avail * 4, 4)) {
         insns[avail] = u32((const uint8_t *)(pc + avail * 4));
         ++avail;
     }
     struct excl_plan plan;
-    if (!decode_exclusive_sequence(insns, avail, pc, image, &plan)) return false;
+    if (!decode_exclusive_sequence_ex(insns, avail, pc, image, g_hw_bp_slots, &plan)) {
+        log_declined_ldxr(image, region, region_base, pc, insns, avail);
+        return false;
+    }
     uintptr_t from_off = pc - region_base;
     run_to_exits(child, r, plan.exits, plan.count);
     ++counts->excl_runs;
     if (counts->excl_runs <= 16)
-        printf("Exclusive exit: %s+%#" PRIx64 " -> %s+%#" PRIx64 " (insns=%u exits=%u%s)\n",
+        printf("Exclusive exit: %s+%#" PRIx64 " -> %s+%#" PRIx64 " (insns=%u exits=%u%s arms=%u)\n",
                region, (uint64_t)from_off, region, (uint64_t)(r->pc - region_base),
-               plan.len_insns, plan.count, plan.has_retry ? " retry" : "");
+               plan.len_insns, plan.count, plan.has_retry ? " retry" : "", plan.inlined_arms);
     else if (counts->excl_runs == 17)
         printf("Exclusive exit: %s+%#" PRIx64 " (further repeats silenced)\n",
                region, (uint64_t)from_off);
@@ -3136,7 +3309,7 @@ static void dump_stall_insns(FILE *out, const struct image *image, const char *r
     if (!image || !region || (pc & 3) || !exec_contains(*image, pc, 4)) return;
     fprintf(out, "Stall instructions at %s+%#" PRIx64 " (pc=%#" PRIx64 "):",
             region, (uint64_t)(pc - region_base), (uint64_t)pc);
-    for (unsigned i = 0; i < 8 && exec_contains(*image, pc + i * 4, 4); ++i)
+    for (unsigned i = 0; i < 16 && exec_contains(*image, pc + i * 4, 4); ++i)
         fprintf(out, " %08" PRIx32, u32((const uint8_t *)(pc + i * 4)));
     fputc('\n', out);
 }
@@ -3757,6 +3930,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         snprintf(detail, sizeof(detail), "\"%.160s\" flags=%#x fd=%d err=%d",
                  err == DARWIN_EFAULT ? "<efault>" : path, oflags, new_fd, err);
         log_trap_action(counts->vfs_open, region, off, "open", detail);
+        if (err == DARWIN_ENOENT && counts->vfs_open > 16 && counts->vfs_miss <= 32)
+            printf("%s+%#" PRIx64 ": vfs miss open %s\n", region, off, detail);
         return true;
     }
     case 6:
@@ -3814,6 +3989,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         snprintf(detail, sizeof(detail), "\"%.160s\" mode=%#x err=%d",
                  err == DARWIN_EFAULT ? "<efault>" : path, amode, err);
         log_trap_action(counts->vfs_stat, region, off, "access", detail);
+        if (err == DARWIN_ENOENT && counts->vfs_stat > 16 && counts->vfs_miss <= 32)
+            printf("%s+%#" PRIx64 ": vfs miss access %s\n", region, off, detail);
         return true;
     }
     case 39: {
@@ -3943,8 +4120,10 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         snprintf(detail, sizeof(detail), "\"%.160s\" mode=%#o err=%d",
                  err == DARWIN_EFAULT ? "<efault>" : path,
                  err ? 0u : (unsigned)vfs_u16(st + 4), err);
-        log_trap_action(counts->vfs_stat, region, off,
-                        call.num == 340 ? "lstat64" : (is_at ? "fstatat64" : "stat64"), detail);
+        const char *sname = call.num == 340 ? "lstat64" : (is_at ? "fstatat64" : "stat64");
+        log_trap_action(counts->vfs_stat, region, off, sname, detail);
+        if (err == DARWIN_ENOENT && counts->vfs_stat > 16 && counts->vfs_miss <= 32)
+            printf("%s+%#" PRIx64 ": vfs miss %s %s\n", region, off, sname, detail);
         return true;
     }
     case 339: {
@@ -4203,6 +4382,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         reply_bsd(child, r, err, 0, 0);
         snprintf(detail, sizeof(detail), "\"%.*s\" err=%d", (int)namelen_u64, name, err);
         log_trap_action(counts->sysctl, region, off, "sysctlbyname", detail);
+        if (!entry && counts->sysctl > 16 && counts->sysctl_miss <= 32)
+            printf("%s+%#" PRIx64 ": sysctl miss %s\n", region, off, detail);
         return true;
     }
     case 294: {

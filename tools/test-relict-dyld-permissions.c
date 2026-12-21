@@ -180,14 +180,87 @@ static void check_exclusive_decoder(const struct image *cache) {
         decode_exclusive_sequence(with_svc, 4, base, cache, &plan) ||
         decode_exclusive_sequence(with_mrs, 4, base, cache, &plan) ||
         decode_exclusive_sequence(with_bl, 4, base, cache, &plan) ||
-        decode_exclusive_sequence(too_many, 7, base, cache, &plan))
+        decode_exclusive_sequence_ex(too_many, 7, base, cache, 4, &plan))
         fail("exclusive decoder accepted unsafe sequence");
+
+    // 5-exit sequence succeeds when >= 5 HW breakpoint slots are available.
+    if (!decode_exclusive_sequence_ex(too_many, 7, base, cache, 6, &plan) || plan.count != 5)
+        fail("5-exit exclusive sequence rejected with 6 HW breakpoints");
+
+    // Exact live 15G77 cache+0xcd804 sequence (8 dumped words + cbnz w9, -0x20 retry).
+    // Note: c85f7c09 is 64-bit ldxr x9, [x0]; b76002e9 is tbnz x9, #44; b7580349 is tbnz x9, #43.
+    const uint32_t cd804[] = {
+        0xc85f7c09, // +0x00: ldxr x9, [x0]
+        0x360002c9, // +0x04: tbz  w9, #0, +0x5c
+        0xeb08012a, // +0x08: subs x10, x9, x8
+        0x540000e2, // +0x0c: b.hs +0x28 (exit or diamond arm)
+        0xb76002e9, // +0x10: tbnz x9, #44, +0x6c
+        0xb7580349, // +0x14: tbnz x9, #43, +0x7c
+        0xb2550129, // +0x18: orr  x9, x9, #0x80000000000
+        0xc8097c09, // +0x1c: stxr w9, x9, [x0]
+        0x35ffff09, // +0x20: cbnz w9, -0x20 (retry to +0x00)
+    };
+    if (decode_exclusive_sequence_ex(cd804, 9, base, cache, 4, &plan))
+        fail("cache+0xcd804 5-exit sequence should fail with only 4 HW breakpoints");
+    if (!decode_exclusive_sequence_ex(cd804, 9, base, cache, 6, &plan) ||
+        plan.count != 5 || plan.len_insns != 9 || !plan.has_retry ||
+        !has_exit(&plan, base + 0x5c) || !has_exit(&plan, base + 0x28) ||
+        !has_exit(&plan, base + 0x6c) || !has_exit(&plan, base + 0x7c) ||
+        !has_exit(&plan, base + 0x24))
+        fail("cache+0xcd804 live 5-exit decode failed");
+
+    // Diamond CFG variant: b.hs +0x28 leads to a second STXR + CBNZ retry loop at +0x28.
+    // The decoder MUST inline +0x28 (no breakpoint at +0x28) so the exclusive monitor survives!
+    const uint32_t cd804_diamond[] = {
+        0xc85f7c09, // +0x00: ldxr x9, [x0]
+        0x360002c9, // +0x04: tbz  w9, #0, +0x5c
+        0xeb08012a, // +0x08: subs x10, x9, x8
+        0x540000e2, // +0x0c: b.hs +0x28
+        0xb76002e9, // +0x10: tbnz x9, #44, +0x6c
+        0xb7580349, // +0x14: tbnz x9, #43, +0x7c
+        0xb2550129, // +0x18: orr  x9, x9, #0x80000000000
+        0xc8097c09, // +0x1c: stxr w9, x9, [x0]
+        0x35ffff09, // +0x20: cbnz w9, -0x20
+        0xd65f03c0, // +0x24: ret (exit)
+        0xc80a7c0a, // +0x28: stxr w10, x10, [x0]
+        0x35fffeaa, // +0x2c: cbnz w10, -0x2c (retry to +0x00)
+        0xd65f03c0, // +0x30: ret (exit)
+    };
+    if (!decode_exclusive_sequence_ex(cd804_diamond, 13, base, cache, 6, &plan) ||
+        plan.inlined_arms != 1 || plan.count != 5 ||
+        has_exit(&plan, base + 0x28) ||
+        !has_exit(&plan, base + 0x5c) || !has_exit(&plan, base + 0x6c) ||
+        !has_exit(&plan, base + 0x7c) || !has_exit(&plan, base + 0x24) ||
+        !has_exit(&plan, base + 0x30))
+        fail("cache+0xcd804 diamond STXR arm was not inlined cleanly");
+
+    // Rejoin CFG variant: b.hs +0x28 computes value and branches back to +0x1c (main STXR).
+    const uint32_t cd804_rejoin[] = {
+        0xc85f7c09, // +0x00: ldxr x9, [x0]
+        0x360002c9, // +0x04: tbz  w9, #0, +0x5c
+        0xeb08012a, // +0x08: subs x10, x9, x8
+        0x540000e2, // +0x0c: b.hs +0x28
+        0xb76002e9, // +0x10: tbnz x9, #44, +0x6c
+        0xb7580349, // +0x14: tbnz x9, #43, +0x7c
+        0xb2550129, // +0x18: orr  x9, x9, #0x80000000000
+        0xc8097c09, // +0x1c: stxr w9, x9, [x0]
+        0x35ffff09, // +0x20: cbnz w9, -0x20
+        0xd65f03c0, // +0x24: ret
+        0xaa0a03e9, // +0x28: mov x9, x10
+        0x17fffffc, // +0x2c: b -0x10 (+0x1c main STXR)
+    };
+    if (!decode_exclusive_sequence_ex(cd804_rejoin, 12, base, cache, 6, &plan) ||
+        plan.inlined_arms != 1 || plan.count != 4 ||
+        has_exit(&plan, base + 0x28) ||
+        !has_exit(&plan, base + 0x5c) || !has_exit(&plan, base + 0x6c) ||
+        !has_exit(&plan, base + 0x7c) || !has_exit(&plan, base + 0x24))
+        fail("cache+0xcd804 rejoin STXR arm was not inlined cleanly");
 
     const uint32_t oob[] = {0x885ffc09, 0x3507ffa9, 0x88097c08, 0x35ffffa9};
     if (decode_exclusive_sequence(oob, 4, base, cache, &plan))
         fail("exclusive decoder accepted out-of-image exit");
 
-    puts("PASS: exclusive sequence decoder (loops, single-attempt, CLREX/DMB/TBNZ, rejections)");
+    puts("PASS: exclusive sequence decoder (loops, diamond STXR/rejoin, cache+0xcd804, CLREX/DMB/TBNZ, rejections)");
 }
 
 static bool test_local_zero(void *ctx, uintptr_t addr, size_t len) {
