@@ -665,6 +665,64 @@ static void check_pending_step_and_bsd_helpers(void) {
     puts("PASS: pending_step diff checks, sigprocmask rules, VM errno mapping, and bsdthread_register");
 }
 
+static void check_darwin_low_va(const struct image *dyld, const struct image *launchd) {
+    // Live 15G77 libobjc fault replay: 0xff37cea00330 masked by FAST_DATA_MASK became 0x7f37cea00330.
+    if (darwin_ptr_mask_safe(UINT64_C(0xff37cea00330), 8) ||
+        darwin_ptr_mask_safe(UINT64_C(0x7f37cea00330), 8) ||
+        darwin_ptr_mask_safe(UINT64_C(0x0000001000000000), 8) ||
+        darwin_ptr_mask_safe(DARWIN_ARM64_VM_MAX_ADDR, DARWIN_PAGE) ||
+        darwin_ptr_mask_safe(DARWIN_ARM64_VM_MAX_ADDR - DARWIN_PAGE + 1, DARWIN_PAGE) ||
+        darwin_ptr_mask_safe(UINT64_C(0x100000000), DARWIN_PAGE) ||
+        darwin_ptr_mask_safe(UINT64_C(0x180000000), DARWIN_PAGE) ||
+        darwin_ptr_mask_safe(UINT64_C(0x1c0000000), DARWIN_PAGE) ||
+        darwin_ptr_mask_safe(DARWIN_ARM64_VM_LOW_MIN, 0))
+        fail("darwin_ptr_mask_safe accepted unsafe VA");
+
+    if (!darwin_ptr_mask_safe(DARWIN_ARM64_VM_LOW_MIN, GUEST_VM_ARENA_SIZE) ||
+        !darwin_ptr_mask_safe(DARWIN_ARM64_VM_MAX_ADDR - DARWIN_PAGE, DARWIN_PAGE))
+        fail("darwin_ptr_mask_safe rejected valid low VA");
+
+    // Verify mapped dyld stays strictly inside Darwin 36-bit low VA.
+    if (!darwin_ptr_mask_safe(dyld->base, dyld->high - dyld->low) ||
+        !darwin_ptr_mask_safe(dyld->entry, 4))
+        fail("mapped dyld outside Darwin low VA");
+
+    // Allocate a real 64 MiB 8 MiB-aligned rw-p guest VM arena via mmap_darwin_low().
+    const size_t align = 8u * 1024u * 1024u;
+    void *arena = mmap_darwin_low(GUEST_VM_ARENA_SIZE, PROT_READ | PROT_WRITE, align,
+                                  "test reserve guest VM arena in Darwin low VA");
+    uintptr_t a = (uintptr_t)arena;
+    if ((a & (align - 1)) != 0 ||
+        !darwin_ptr_mask_safe((uint64_t)a, GUEST_VM_ARENA_SIZE))
+        fail("test arena alignment or low-VA check failed");
+    check_permissions(a, "rw-p");
+    const uint64_t sample_offsets[] = {0, 0x100000, 0x800000, GUEST_VM_ARENA_SIZE - 8};
+    for (size_t i = 0; i < sizeof(sample_offsets) / sizeof(sample_offsets[0]); ++i) {
+        uint64_t ptr = (uint64_t)a + sample_offsets[i];
+        if ((ptr & DARWIN_ARM64_ISA_MASK) != ptr ||
+            (ptr & DARWIN_ARM64_FAST_DATA_MASK) != ptr)
+            fail("arena pointer truncated by libobjc ISA_MASK or FAST_DATA_MASK");
+    }
+    ((volatile uint8_t *)arena)[0] = 0x5a;
+    ((volatile uint8_t *)arena)[GUEST_VM_ARENA_SIZE - 1] = 0xa5;
+
+    // Concurrent low-VA stack allocation must pick a separate non-overlapping slot.
+    struct trace_options stack_opts = {0};
+    uintptr_t sp = build_stack(launchd->header, "/sbin/launchd", &stack_opts);
+    if (!darwin_ptr_mask_safe((uint64_t)stack_opts.stack_low,
+                              stack_opts.stack_high - stack_opts.stack_low) ||
+        !darwin_ptr_mask_safe((uint64_t)sp, 8) ||
+        (stack_opts.stack_low < a + GUEST_VM_ARENA_SIZE && a < stack_opts.stack_high))
+        fail("guest stack placement outside low VA or overlaps arena");
+    check_permissions(stack_opts.stack_low, "rw-p");
+    check_permissions(stack_opts.stack_low - (uintptr_t)page, "---p");
+
+    munmap((void *)(stack_opts.stack_low - (uintptr_t)page),
+           (size_t)page + (stack_opts.stack_high - stack_opts.stack_low));
+    munmap(arena, GUEST_VM_ARENA_SIZE);
+    puts("PASS: Darwin low-VA placement (ISA_MASK/FAST_DATA_MASK, arena, dyld, stack)");
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) fail("expected launchd, dyld and cache fixture paths");
     page = sysconf(_SC_PAGESIZE);
@@ -714,6 +772,7 @@ int main(int argc, char **argv) {
     check_guest_vm(&dyld);
     check_mig_server();
     check_pending_step_and_bsd_helpers();
+    check_darwin_low_va(&dyld, &exec_launchd);
     // Inspection mode must still strip PROT_EXEC even if allow_exec is passed.
     munmap((void *)exec_launchd.base, exec_launchd.high - exec_launchd.low);
     struct image inspected_exec = map_macho(argv[1], SYSTEM_MAIN, true, true);

@@ -108,6 +108,62 @@ static void *reserve_at(uint64_t va, size_t size) {
     }
     return p;
 }
+// iOS 11 ARM64 (xnu-4570 / objc4) user VA limits:
+// - MACH_VM_MAX_ADDRESS = 0x0000000fc0000000 (63 GiB, below commpage at 0xfffffc000)
+// - ISA_MASK            = 0x0000000ffffffff8 (36-bit non-pointer isa class mask)
+// - FAST_DATA_MASK      = 0x00007ffffffffff8 (47-bit class_data_bits_t mask; strips bit 47+)
+// Start above launchd (0x100000000), dyld_shared_cache (0x180000000..), and
+// libmalloc's nano probe window (0x1c0000000..0x1e0000000).
+#define DARWIN_ARM64_VM_LOW_MIN     UINT64_C(0x0000000200000000)
+#define DARWIN_ARM64_VM_MAX_ADDR    UINT64_C(0x0000000fc0000000)
+#define DARWIN_ARM64_ISA_MASK       UINT64_C(0x0000000ffffffff8)
+#define DARWIN_ARM64_FAST_DATA_MASK UINT64_C(0x00007ffffffffff8)
+#define DARWIN_ARM64_VM_SLOT_STEP   UINT64_C(0x0000000008000000) // 128 MiB step
+
+static bool darwin_ptr_mask_safe(uint64_t addr, size_t len) {
+    if (!len || addr < DARWIN_ARM64_VM_LOW_MIN || addr >= DARWIN_ARM64_VM_MAX_ADDR)
+        return false;
+    if (len > DARWIN_ARM64_VM_MAX_ADDR - addr)
+        return false;
+    uint64_t last_aligned = (addr + (uint64_t)(len - 1)) & ~UINT64_C(7);
+    return (last_aligned & DARWIN_ARM64_ISA_MASK) == last_aligned &&
+           (last_aligned & DARWIN_ARM64_FAST_DATA_MASK) == last_aligned;
+}
+
+static void *mmap_darwin_low(size_t len, int prot, size_t align, const char *label) {
+    if (!len || !align || (align & (align - 1)) != 0 ||
+        align > DARWIN_ARM64_VM_SLOT_STEP ||
+        len > DARWIN_ARM64_VM_MAX_ADDR - DARWIN_ARM64_VM_LOW_MIN)
+        fail(label);
+    uint64_t max_start = DARWIN_ARM64_VM_MAX_ADDR - (uint64_t)len;
+    for (uint64_t cand = DARWIN_ARM64_VM_LOW_MIN; cand <= max_start; cand += DARWIN_ARM64_VM_SLOT_STEP) {
+        if (cand & (align - 1)) continue;
+#ifdef MAP_FIXED_NOREPLACE
+        void *p = mmap((void *)(uintptr_t)cand, len, prot,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p == MAP_FAILED) {
+            if (errno == EEXIST) continue;
+            sysfail(label);
+        }
+        if ((uintptr_t)p != cand || !darwin_ptr_mask_safe((uint64_t)(uintptr_t)p, len)) {
+            munmap(p, len);
+            fail(label);
+        }
+        return p;
+#else
+        // Hint only (never MAP_FIXED): reject out-of-window or misaligned placements.
+        void *p = mmap((void *)(uintptr_t)cand, len, prot,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) sysfail(label);
+        uintptr_t got = (uintptr_t)p;
+        if (darwin_ptr_mask_safe((uint64_t)got, len) && (got & (align - 1)) == 0)
+            return p;
+        munmap(p, len);
+#endif
+    }
+    fail(label);
+    return NULL;
+}
 static void map_darwin_commpage(void) {
     // XNU 4570 osfmk/arm/cpu_capabilities.h and arm/commpage/commpage.c.
     // Advertise the Darwin AArch64 16 KiB profile, not Linux's host page size.
@@ -219,13 +275,9 @@ static struct image map_macho(const char *path, enum image_role role,
         fail("missing or unsupported Mach-O load layout");
     size_t span = im.high - im.low;
     if (dylinker) {
-        void *p = mmap(NULL, span + DARWIN_PAGE, PROT_NONE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (p == MAP_FAILED) sysfail("reserve dyld");
-        im.base = ((uintptr_t)p + DARWIN_PAGE - 1) & ~(uintptr_t)(DARWIN_PAGE - 1);
-        size_t prefix = im.base - (uintptr_t)p;
-        if (prefix) munmap(p, prefix);
-        munmap((void *)(im.base + span), DARWIN_PAGE - prefix);
+        void *p = mmap_darwin_low(span, PROT_NONE, DARWIN_PAGE,
+                                  "reserve dyld in Darwin low VA");
+        im.base = (uintptr_t)p;
     } else {
         im.base = (uintptr_t)reserve_at(im.low, span);
     }
@@ -384,9 +436,10 @@ static uintptr_t build_stack(uintptr_t header, const char *path, struct trace_op
     size_t path_bytes = strlen(path) + 1;
     if (path_bytes > 1024) fail("startup path too long");
     const size_t stack_size = 1024 * 1024;
-    unsigned char *guard = mmap(NULL, (size_t)page + stack_size, PROT_NONE,
-                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (guard == MAP_FAILED) sysfail("reserve guest stack");
+    size_t stack_align = (size_t)page > (size_t)DARWIN_PAGE ? (size_t)page : (size_t)DARWIN_PAGE;
+    unsigned char *guard = mmap_darwin_low((size_t)page + stack_size, PROT_NONE,
+                                           stack_align,
+                                           "reserve guest stack in Darwin low VA");
     unsigned char *bottom = guard + page;
     if (mprotect(bottom, stack_size, PROT_READ | PROT_WRITE) < 0) sysfail("protect guest stack");
     uint64_t random;
@@ -2243,14 +2296,10 @@ static bool guest_zero_child(void *ctx, uintptr_t addr, size_t len) {
 
 static void reserve_guest_vm_arena(struct guest_vm_arena *vm) {
     size_t span = (size_t)GUEST_VM_ARENA_SIZE;
-    void *raw = mmap(NULL, span + DARWIN_PAGE, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (raw == MAP_FAILED) sysfail("reserve guest VM arena");
-    uintptr_t aligned = ((uintptr_t)raw + DARWIN_PAGE - 1) & ~(uintptr_t)(DARWIN_PAGE - 1);
-    size_t prefix = aligned - (uintptr_t)raw;
-    if (prefix) munmap(raw, prefix);
-    if (DARWIN_PAGE - prefix) munmap((void *)(aligned + span), DARWIN_PAGE - prefix);
-    guest_vm_init(vm, aligned, span);
+    const size_t align = 8u * 1024u * 1024u; // 8 MiB (matches libmalloc small-zone mask)
+    void *aligned = mmap_darwin_low(span, PROT_READ | PROT_WRITE, align,
+                                    "reserve guest VM arena in Darwin low VA");
+    guest_vm_init(vm, (uintptr_t)aligned, span);
     printf("Guest VM arena: %#" PRIxPTR "-%#" PRIxPTR " (%u MiB rw-p, non-executable)\n",
            vm->base, vm->end, (unsigned)(span / (1024u * 1024u)));
 }
@@ -3168,7 +3217,7 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
     bool entered_cache = false, entered_main = false;
     uintptr_t last_sample_pc = 0;
     unsigned same_sample_count = 0;
-    const unsigned budget = opts->allow_exec ? 1572864 : opts->system_main ? 786432 : opts->diagnostic ? 196608 : 65536;
+    const unsigned budget = opts->allow_exec ? 8388608 : opts->system_main ? 786432 : opts->diagnostic ? 196608 : 65536;
     const struct image *exec_cache = opts->allow_exec ? opts->cache : NULL;
     const struct image *exec_main = opts->allow_exec ? opts->system_main : NULL;
     for (unsigned step = 0; ; ++step) {

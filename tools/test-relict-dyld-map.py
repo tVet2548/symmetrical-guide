@@ -262,6 +262,7 @@ def main():
                 "PASS: guest Mach VM arena (map/alloc/dealloc/split/protect/zero-on-reuse/caps/EXEC refusal)",
                 "PASS: Mach IPC/MIG server (host_info/stats/version/page_size/clocks/ports/task/sem)",
                 "PASS: pending_step diff checks, sigprocmask rules, VM errno mapping, and bsdthread_register",
+                "PASS: Darwin low-VA placement (ISA_MASK/FAST_DATA_MASK, arena, dyld, stack)",
             ):
                 if marker not in perm_result.stdout:
                     raise AssertionError(f"missing {marker!r} in {perm_result.stdout!r}")
