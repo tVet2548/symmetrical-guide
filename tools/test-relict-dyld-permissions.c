@@ -325,6 +325,220 @@ static void check_guest_vm(const struct image *dyld) {
     puts("PASS: guest Mach VM arena (map/alloc/dealloc/split/protect/zero-on-reuse/caps/EXEC refusal)");
 }
 
+struct test_port_state {
+    uint32_t next;
+    uint32_t host_port;
+    uint32_t reply_port;
+};
+
+static uint32_t test_alloc_port(void *ctx) {
+    return ((struct test_port_state *)ctx)->next++;
+}
+
+static bool test_valid_port(void *ctx, uint32_t name) {
+    const struct test_port_state *p = (const struct test_port_state *)ctx;
+    return name == TASK_PORT || name == p->reply_port || name == p->host_port ||
+           (name > TASK_PORT && name < p->next);
+}
+
+static void check_mig_server(void) {
+    // Verify fast-path port/msg/semaphore trap selector decoding.
+    uint64_t args[8] = {0};
+    const int32_t ipc_traps[] = {-16, -17, -19, -21, -24, -31, -32, -36, -37};
+    for (size_t i = 0; i < sizeof(ipc_traps) / sizeof(ipc_traps[0]); ++i) {
+        struct darwin_call c = decode_darwin_call((uint64_t)(int64_t)ipc_traps[i], args);
+        if (c.kind != CALL_MACH || c.num != ipc_traps[i]) fail("IPC Mach trap decode");
+    }
+
+    struct guest_vm_arena vm;
+    guest_vm_init(&vm, 0x100000000, 64 * 1024 * 1024);
+    vm.total_bytes = 2 * DARWIN_PAGE;
+
+    struct test_port_state pstate = {.next = 7, .host_port = 5, .reply_port = 6};
+    uint32_t cal_port = 0, sys_port = 0, thread_refs = 2;
+    struct guest_mig_env env = {
+        .host_port = 5,
+        .thread_port = 3,
+        .calendar_clock_port = &cal_port,
+        .system_clock_port = &sys_port,
+        .thread_send_refs = &thread_refs,
+        .alloc_port = test_alloc_port,
+        .valid_port = test_valid_port,
+        .port_ctx = &pstate,
+        .vm = &vm,
+        .rt_sec = 1700000000,
+        .rt_nsec = 123456,
+        .mono_sec = 42,
+        .mono_nsec = 999,
+    };
+
+    uint8_t req[64], rep[DARWIN_MIG_MAX_MSG];
+    size_t rep_len = 0;
+    uint32_t msgh_id = 0;
+    int32_t kr = 0;
+    const char *op = NULL;
+
+    // 1. Live trace replay: host_info(HOST_BASIC_INFO), send_size=40, rcv_size=320,
+    //    rcv_name=6, msgh_size=0 in header (mirrors libSystem_initializer).
+    memset(req, 0, sizeof(req));
+    mig_put_header(req, 0x1513, 0, 6, MIG_HOST_INFO);
+    mig_put_u32(req + 8, 5); // remote = host_port
+    mig_put_ndr(req + 24);
+    mig_put_u32(req + 32, DARWIN_HOST_BASIC_INFO);
+    mig_put_u32(req + 36, 12);
+    if (!dispatch_mig_message(&env, req, 40, 6, rep, 320, &rep_len, &msgh_id, &kr, &op) ||
+        kr != DARWIN_KERN_SUCCESS || msgh_id != 200 || rep_len != 88 ||
+        mig_get_u32(rep + 4) != 88 || mig_get_u32(rep + 12) != 6 ||
+        mig_get_u32(rep + 20) != 300 || mig_get_u32(rep + 32) != 0 ||
+        mig_get_u32(rep + 36) != 12 || mig_get_u32(rep + 40) != 1 ||
+        mig_get_u32(rep + 52) != DARWIN_CPU_TYPE_ARM64 ||
+        mig_get_u32(rep + 92) != 8 /* trailer_size */)
+        fail("host_info HOST_BASIC_INFO replay failed");
+
+    // 2. HOST_PRIORITY_INFO, HOST_SCHED_INFO, HOST_CAN_HAS_DEBUGGER, HOST_PREFERRED_USER_ARCH.
+    mig_put_u32(req + 32, DARWIN_HOST_PRIORITY_INFO);
+    mig_put_u32(req + 36, 8);
+    if (!dispatch_mig_message(&env, req, 40, 6, rep, 320, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 36) != 8 || mig_get_u32(rep + 52) != 31 ||
+        mig_get_u32(rep + 68) != 79)
+        fail("host_info HOST_PRIORITY_INFO failed");
+
+    mig_put_u32(req + 32, DARWIN_HOST_SCHED_INFO);
+    mig_put_u32(req + 36, 2);
+    if (!dispatch_mig_message(&env, req, 40, 6, rep, 320, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 40) != 1 || mig_get_u32(rep + 44) != 10)
+        fail("host_info HOST_SCHED_INFO failed");
+
+    // Too-small outCnt -> MIG_ARRAY_TOO_LARGE; unknown flavor -> KERN_INVALID_ARGUMENT.
+    mig_put_u32(req + 32, DARWIN_HOST_BASIC_INFO);
+    mig_put_u32(req + 36, 4);
+    if (!dispatch_mig_message(&env, req, 40, 6, rep, 320, &rep_len, &msgh_id, &kr, &op) ||
+        kr != DARWIN_MIG_ARRAY_TOO_LARGE || mig_get_u32(rep + 32) != (uint32_t)DARWIN_MIG_ARRAY_TOO_LARGE)
+        fail("host_info MIG_ARRAY_TOO_LARGE check failed");
+    mig_put_u32(req + 32, 999);
+    mig_put_u32(req + 36, 12);
+    if (!dispatch_mig_message(&env, req, 40, 6, rep, 320, &rep_len, &msgh_id, &kr, &op) ||
+        kr != DARWIN_KERN_INVALID_ARGUMENT)
+        fail("host_info unknown flavor check failed");
+
+    // 3. host_kernel_version (201) & host_page_size (202).
+    mig_put_header(req, 0x1513, 32, 6, MIG_HOST_KERNEL_VERSION);
+    mig_put_u32(req + 8, 5);
+    if (!dispatch_mig_message(&env, req, 32, 6, rep, 600, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || rep_len != 548 || strncmp((const char *)(rep + 36), "Darwin Kernel Version 17.7.0", 28) != 0)
+        fail("host_kernel_version failed");
+
+    mig_put_header(req, 0x1513, 32, 6, MIG_HOST_PAGE_SIZE);
+    mig_put_u32(req + 8, 5);
+    uint64_t ps = 0;
+    if (!dispatch_mig_message(&env, req, 32, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || rep_len != 48)
+        fail("host_page_size failed");
+    memcpy(&ps, rep + 40, sizeof(ps));
+    if (ps != DARWIN_PAGE) fail("host_page_size value mismatch");
+
+    // 4. host_get_clock_service (206) for SYSTEM_CLOCK (0) and CALENDAR_CLOCK (1) + clock_get_time (1000).
+    mig_put_header(req, 0x1513, 36, 6, MIG_HOST_GET_CLOCK_SERVICE);
+    mig_put_u32(req + 8, 5);
+    mig_put_u32(req + 32, DARWIN_SYSTEM_CLOCK);
+    if (!dispatch_mig_message(&env, req, 36, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || !(mig_get_u32(rep) & DARWIN_MACH_MSGH_BITS_COMPLEX) ||
+        mig_get_u32(rep + 24) != 1 || mig_get_u32(rep + 28) != 7 || sys_port != 7 ||
+        rep[38] != DARWIN_MACH_MSG_TYPE_MOVE_SEND || rep[39] != DARWIN_MACH_MSG_PORT_DESCRIPTOR)
+        fail("host_get_clock_service SYSTEM_CLOCK failed");
+
+    mig_put_u32(req + 32, DARWIN_CALENDAR_CLOCK);
+    if (!dispatch_mig_message(&env, req, 36, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || cal_port != 8 || mig_get_u32(rep + 28) != 8)
+        fail("host_get_clock_service CALENDAR_CLOCK failed");
+
+    // Verify repeat call reuses cached clock port.
+    if (!dispatch_mig_message(&env, req, 36, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        mig_get_u32(rep + 28) != 8 || pstate.next != 9)
+        fail("host_get_clock_service did not reuse clock port");
+
+    // Verify clock_get_time returns monotonic for SYSTEM_CLOCK and realtime for CALENDAR_CLOCK.
+    mig_put_header(req, 0x1513, 32, 6, MIG_CLOCK_GET_TIME);
+    mig_put_u32(req + 8, sys_port);
+    if (!dispatch_mig_message(&env, req, 32, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 36) != 42 || mig_get_u32(rep + 40) != 999)
+        fail("clock_get_time SYSTEM_CLOCK failed");
+    mig_put_u32(req + 8, cal_port);
+    if (!dispatch_mig_message(&env, req, 32, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 36) != 1700000000 || mig_get_u32(rep + 40) != 123456)
+        fail("clock_get_time CALENDAR_CLOCK failed");
+
+    // 5. host_statistics64 (219) reflects active VM arena pages.
+    mig_put_header(req, 0x1513, 40, 6, MIG_HOST_STATISTICS64);
+    mig_put_u32(req + 8, 5);
+    mig_put_u32(req + 32, DARWIN_HOST_VM_INFO64);
+    mig_put_u32(req + 36, 38);
+    uint32_t total_pages = (uint32_t)(DARWIN_D10AP_MEM_BYTES / DARWIN_PAGE);
+    if (!dispatch_mig_message(&env, req, 40, 6, rep, 320, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 36) != 38 ||
+        mig_get_u32(rep + 40) != total_pages - 2 || mig_get_u32(rep + 44) != 2)
+        fail("host_statistics64 HOST_VM_INFO64 failed");
+
+    // 6. mach_port_allocate (3204), mach_port_mod_refs (3208), mach_port_deallocate (3206).
+    mig_put_header(req, 0x1513, 36, 6, MIG_MACH_PORT_ALLOCATE);
+    mig_put_u32(req + 8, TASK_PORT);
+    mig_put_u32(req + 32, 1); // MACH_PORT_RIGHT_RECEIVE
+    if (!dispatch_mig_message(&env, req, 36, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 36) != 9)
+        fail("mach_port_allocate failed");
+
+    mig_put_header(req, 0x1513, 44, 6, MIG_MACH_PORT_MOD_REFS);
+    mig_put_u32(req + 8, TASK_PORT);
+    mig_put_u32(req + 32, 3); // thread_port
+    mig_put_u32(req + 36, 0); // MACH_PORT_RIGHT_SEND
+    mig_put_u32(req + 40, 1);
+    if (!dispatch_mig_message(&env, req, 44, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || thread_refs != 3)
+        fail("mach_port_mod_refs failed");
+
+    mig_put_header(req, 0x1513, 36, 6, MIG_MACH_PORT_DEALLOCATE);
+    mig_put_u32(req + 8, TASK_PORT);
+    mig_put_u32(req + 32, 3);
+    if (!dispatch_mig_message(&env, req, 36, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || thread_refs != 2)
+        fail("mach_port_deallocate failed");
+
+    mig_put_u32(req + 32, 999);
+    if (!dispatch_mig_message(&env, req, 36, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        kr != DARWIN_KERN_INVALID_NAME)
+        fail("mach_port_deallocate invalid name check failed");
+
+    // 7. task_get_special_port (3409), task_info (3405), semaphore_create (3418).
+    mig_put_header(req, 0x1513, 36, 6, MIG_TASK_GET_SPECIAL_PORT);
+    mig_put_u32(req + 8, TASK_PORT);
+    mig_put_u32(req + 32, DARWIN_TASK_HOST_NAME_PORT);
+    if (!dispatch_mig_message(&env, req, 36, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 28) != 5)
+        fail("task_get_special_port HOST_NAME_PORT failed");
+
+    mig_put_header(req, 0x1513, 40, 6, MIG_TASK_INFO);
+    mig_put_u32(req + 8, TASK_PORT);
+    mig_put_u32(req + 32, DARWIN_MACH_TASK_BASIC_INFO);
+    mig_put_u32(req + 36, 12);
+    if (!dispatch_mig_message(&env, req, 40, 6, rep, 128, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 36) != 12)
+        fail("task_info MACH_TASK_BASIC_INFO failed");
+
+    mig_put_header(req, 0x1513, 40, 6, MIG_SEMAPHORE_CREATE);
+    mig_put_u32(req + 8, TASK_PORT);
+    if (!dispatch_mig_message(&env, req, 40, 6, rep, 64, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 28) != 10)
+        fail("semaphore_create failed");
+
+    // 8. Unknown MIG ID must return false so the tracer dumps full header+payload.
+    mig_put_header(req, 0x1513, 32, 6, 9999);
+    mig_put_u32(req + 8, 5);
+    if (dispatch_mig_message(&env, req, 32, 6, rep, 320, &rep_len, &msgh_id, &kr, &op))
+        fail("unknown MIG message should return false");
+
+    puts("PASS: Mach IPC/MIG server (host_info/stats/version/page_size/clocks/ports/task/sem)");
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) fail("expected launchd, dyld and cache fixture paths");
     page = sysconf(_SC_PAGESIZE);
@@ -372,6 +586,7 @@ int main(int argc, char **argv) {
     check_darwin_call_and_sysctl(&dyld, &exec_cache, &exec_launchd);
     check_exclusive_decoder(&exec_cache);
     check_guest_vm(&dyld);
+    check_mig_server();
     // Inspection mode must still strip PROT_EXEC even if allow_exec is passed.
     munmap((void *)exec_launchd.base, exec_launchd.high - exec_launchd.low);
     struct image inspected_exec = map_macho(argv[1], SYSTEM_MAIN, true, true);

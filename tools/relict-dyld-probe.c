@@ -450,7 +450,63 @@ enum {
     D10AP_TIMEBASE_NUMER = 125,
     D10AP_TIMEBASE_DENOM = 3,
     D10AP_TIMEBASE_HZ = 24000000,
+    DARWIN_MACH_SEND_MSG = 0x1,
+    DARWIN_MACH_RCV_MSG = 0x2,
+    DARWIN_MACH_MSG_TYPE_MOVE_SEND = 17,
+    DARWIN_MACH_MSG_TYPE_MOVE_SEND_ONCE = 18,
+    DARWIN_MACH_MSG_TYPE_COPY_SEND = 19,
+    DARWIN_MACH_MSG_PORT_DESCRIPTOR = 0,
+    DARWIN_MACH_MSG_SUCCESS = 0,
+    DARWIN_MACH_SEND_INVALID_DEST = 0x10000003,
+    DARWIN_MACH_RCV_TOO_LARGE = 0x10004004,
+    DARWIN_KERN_NAME_EXISTS = 13,
+    DARWIN_KERN_INVALID_NAME = 15,
+    DARWIN_KERN_INVALID_RIGHT = 17,
+    DARWIN_MIG_TYPE_ERROR = -300,
+    DARWIN_MIG_BAD_ID = -303,
+    DARWIN_MIG_ARRAY_TOO_LARGE = -307,
+    DARWIN_HOST_BASIC_INFO = 1,
+    DARWIN_HOST_SCHED_INFO = 3,
+    DARWIN_HOST_PRIORITY_INFO = 5,
+    DARWIN_HOST_CAN_HAS_DEBUGGER = 11,
+    DARWIN_HOST_PREFERRED_USER_ARCH = 12,
+    DARWIN_HOST_LOAD_INFO = 1,
+    DARWIN_HOST_VM_INFO = 2,
+    DARWIN_HOST_CPU_LOAD_INFO = 3,
+    DARWIN_HOST_VM_INFO64 = 4,
+    DARWIN_TASK_THREAD_TIMES_INFO = 3,
+    DARWIN_TASK_BASIC_INFO_64 = 5,
+    DARWIN_MACH_TASK_BASIC_INFO = 20,
+    DARWIN_TASK_KERNEL_PORT = 1,
+    DARWIN_TASK_HOST_NAME_PORT = 2,
+    DARWIN_TASK_BOOTSTRAP_PORT = 4,
+    DARWIN_SYSTEM_CLOCK = 0,
+    DARWIN_CALENDAR_CLOCK = 1,
+    DARWIN_CLOCK_GET_TIME_RES = 1,
+    DARWIN_CPU_TYPE_ARM64 = 0x0100000c,
+    DARWIN_CPU_SUBTYPE_ARM64_ALL = 0,
+    DARWIN_KERN_VERSION_MAX = 512,
+    DARWIN_MIG_MAX_MSG = 1024,
+    MIG_HOST_INFO = 200,
+    MIG_HOST_KERNEL_VERSION = 201,
+    MIG_HOST_PAGE_SIZE = 202,
+    MIG_HOST_GET_CLOCK_SERVICE = 206,
+    MIG_HOST_STATISTICS = 216,
+    MIG_HOST_STATISTICS64 = 219,
+    MIG_CLOCK_GET_TIME = 1000,
+    MIG_CLOCK_GET_ATTRIBUTES = 1001,
+    MIG_MACH_PORT_ALLOCATE = 3204,
+    MIG_MACH_PORT_DESTROY = 3205,
+    MIG_MACH_PORT_DEALLOCATE = 3206,
+    MIG_MACH_PORT_MOD_REFS = 3208,
+    MIG_MACH_PORT_INSERT_RIGHT = 3214,
+    MIG_TASK_INFO = 3405,
+    MIG_TASK_GET_SPECIAL_PORT = 3409,
+    MIG_SEMAPHORE_CREATE = 3418,
 };
+
+#define DARWIN_MACH_MSGH_BITS_COMPLEX UINT32_C(0x80000000)
+#define DARWIN_D10AP_MEM_BYTES UINT32_C(0x80000000)
 
 #if defined(__aarch64__) || defined(RELICT_PROBE_TEST_HELPERS)
 struct guest_vm_region {
@@ -741,6 +797,458 @@ static int guest_vm_protect(struct guest_vm_arena *vm, uint64_t addr, uint64_t r
         break;
     }
     return DARWIN_KERN_SUCCESS;
+}
+
+static uint32_t mig_get_u32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+static void mig_put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
+static void mig_put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
+
+static void mig_put_ndr(uint8_t *p) {
+    static const uint8_t ndr[8] = {0, 0, 0, 0, 1, 0, 0, 0}; // NDR_INT_LITTLE_ENDIAN
+    memcpy(p, ndr, sizeof(ndr));
+}
+
+static void mig_put_header(uint8_t *reply, uint32_t bits, uint32_t size,
+                           uint32_t local_port, uint32_t id) {
+    mig_put_u32(reply + 0, bits);
+    mig_put_u32(reply + 4, size);
+    mig_put_u32(reply + 8, 0);          // msgh_remote_port
+    mig_put_u32(reply + 12, local_port);
+    mig_put_u32(reply + 16, 0);         // msgh_voucher_port
+    mig_put_u32(reply + 20, id);
+}
+
+static uint32_t mig_simple_reply_bits(void) {
+    return (uint32_t)DARWIN_MACH_MSG_TYPE_MOVE_SEND_ONCE << 8;
+}
+
+static void mig_format_error(uint8_t *reply, uint32_t local_port, uint32_t reply_id,
+                             int32_t kr, size_t *out_len) {
+    memset(reply, 0, 36);
+    mig_put_header(reply, mig_simple_reply_bits(), 36, local_port, reply_id);
+    mig_put_ndr(reply + 24);
+    mig_put_u32(reply + 32, (uint32_t)kr);
+    *out_len = 36;
+}
+
+static void mig_format_port_reply(uint8_t *reply, uint32_t local_port, uint32_t reply_id,
+                                  uint32_t port_name, uint8_t disp, size_t *out_len) {
+    memset(reply, 0, 40);
+    mig_put_header(reply, (uint32_t)DARWIN_MACH_MSGH_BITS_COMPLEX | mig_simple_reply_bits(),
+                   40, local_port, reply_id);
+    mig_put_u32(reply + 24, 1); // msgh_descriptor_count
+    mig_put_u32(reply + 28, port_name);
+    reply[38] = disp;
+    reply[39] = DARWIN_MACH_MSG_PORT_DESCRIPTOR;
+    *out_len = 40;
+}
+
+static const char DARWIN_KERNEL_VERSION_STR[] =
+    "Darwin Kernel Version 17.7.0: Mon Jun 18 20:49:10 PDT 2018; "
+    "root:xnu-4570.71.2~1/RELEASE_ARM64_T8010";
+
+struct guest_mig_env {
+    uint32_t host_port;
+    uint32_t thread_port;
+    uint32_t *calendar_clock_port;
+    uint32_t *system_clock_port;
+    uint32_t *thread_send_refs;
+    uint32_t (*alloc_port)(void *ctx);
+    bool (*valid_port)(void *ctx, uint32_t name);
+    void *port_ctx;
+    const struct guest_vm_arena *vm;
+    int64_t rt_sec;
+    int32_t rt_nsec;
+    int64_t mono_sec;
+    int32_t mono_nsec;
+};
+
+static bool mig_write_array_reply(uint8_t *reply, size_t rcv_size, uint32_t local_port,
+                                  uint32_t reply_id, uint32_t req_cnt, uint32_t out_cnt,
+                                  const void *data, size_t data_bytes, size_t *out_len,
+                                  int32_t *out_kr) {
+    if (req_cnt < out_cnt) {
+        *out_kr = DARWIN_MIG_ARRAY_TOO_LARGE;
+        mig_format_error(reply, local_port, reply_id, *out_kr, out_len);
+        return true;
+    }
+    size_t total = 40 + data_bytes;
+    if (total > DARWIN_MIG_MAX_MSG || total > rcv_size) return false;
+    memset(reply, 0, total);
+    mig_put_header(reply, mig_simple_reply_bits(), (uint32_t)total, local_port, reply_id);
+    mig_put_ndr(reply + 24);
+    mig_put_u32(reply + 32, DARWIN_KERN_SUCCESS);
+    mig_put_u32(reply + 36, out_cnt);
+    if (data_bytes) memcpy(reply + 40, data, data_bytes);
+    *out_len = total;
+    *out_kr = DARWIN_KERN_SUCCESS;
+    return true;
+}
+
+static bool mig_append_trailer(uint8_t *reply, size_t rcv_size, size_t *len) {
+    if (*len > rcv_size) return false;
+    if (rcv_size >= *len + 8 && *len + 8 <= DARWIN_MIG_MAX_MSG) {
+        memset(reply + *len, 0, 8);
+        mig_put_u32(reply + *len + 4, 8); // msgh_trailer_size
+    }
+    return true;
+}
+
+static int32_t mig_fill_host_info(uint32_t flavor, uint8_t *buf, uint32_t *out_cnt,
+                                  size_t *out_bytes) {
+    switch (flavor) {
+    case DARWIN_HOST_BASIC_INFO: {
+        memset(buf, 0, 48);
+        mig_put_u32(buf + 0, 1);                             // max_cpus
+        mig_put_u32(buf + 4, 1);                             // avail_cpus
+        mig_put_u32(buf + 8, DARWIN_D10AP_MEM_BYTES);        // memory_size (2 GiB)
+        mig_put_u32(buf + 12, DARWIN_CPU_TYPE_ARM64);        // cpu_type
+        mig_put_u32(buf + 16, DARWIN_CPU_SUBTYPE_ARM64_ALL); // cpu_subtype
+        mig_put_u32(buf + 20, 0);                            // cpu_threadtype
+        mig_put_u32(buf + 24, 1);                            // physical_cpu
+        mig_put_u32(buf + 28, 1);                            // physical_cpu_max
+        mig_put_u32(buf + 32, 1);                            // logical_cpu
+        mig_put_u32(buf + 36, 1);                            // logical_cpu_max
+        mig_put_u64(buf + 40, (uint64_t)DARWIN_D10AP_MEM_BYTES); // max_mem
+        *out_cnt = 12;
+        *out_bytes = 48;
+        return DARWIN_KERN_SUCCESS;
+    }
+    case DARWIN_HOST_SCHED_INFO:
+        memset(buf, 0, 8);
+        mig_put_u32(buf + 0, 1);  // min_timeout (ms)
+        mig_put_u32(buf + 4, 10); // min_quantum (ms)
+        *out_cnt = 2;
+        *out_bytes = 8;
+        return DARWIN_KERN_SUCCESS;
+    case DARWIN_HOST_PRIORITY_INFO:
+        memset(buf, 0, 32);
+        mig_put_u32(buf + 0, 81);  // kernel_priority (BASEPRI_KERNEL)
+        mig_put_u32(buf + 4, 80);  // system_priority (MINPRI_KERNEL)
+        mig_put_u32(buf + 8, 79);  // server_priority (MAXPRI_RESERVED)
+        mig_put_u32(buf + 12, 31); // user_priority (BASEPRI_DEFAULT)
+        mig_put_u32(buf + 16, 0);  // depress_priority
+        mig_put_u32(buf + 20, 0);  // idle_priority
+        mig_put_u32(buf + 24, 0);  // minimum_priority
+        mig_put_u32(buf + 28, 79); // maximum_priority
+        *out_cnt = 8;
+        *out_bytes = 32;
+        return DARWIN_KERN_SUCCESS;
+    case DARWIN_HOST_CAN_HAS_DEBUGGER:
+        mig_put_u32(buf, 0);
+        *out_cnt = 1;
+        *out_bytes = 4;
+        return DARWIN_KERN_SUCCESS;
+    case DARWIN_HOST_PREFERRED_USER_ARCH:
+        mig_put_u32(buf + 0, DARWIN_CPU_TYPE_ARM64);
+        mig_put_u32(buf + 4, DARWIN_CPU_SUBTYPE_ARM64_ALL);
+        *out_cnt = 2;
+        *out_bytes = 8;
+        return DARWIN_KERN_SUCCESS;
+    default:
+        return DARWIN_KERN_INVALID_ARGUMENT;
+    }
+}
+
+static int32_t mig_fill_host_stats(const struct guest_mig_env *env, uint32_t flavor,
+                                   bool is64, uint8_t *buf, uint32_t *out_cnt,
+                                   size_t *out_bytes) {
+    uint32_t total_pages = (uint32_t)(DARWIN_D10AP_MEM_BYTES / DARWIN_PAGE);
+    uint32_t used_pages = env->vm ? (uint32_t)(env->vm->total_bytes / DARWIN_PAGE) : 0;
+    if (used_pages > total_pages) used_pages = total_pages;
+    uint32_t free_pages = total_pages - used_pages;
+    if (is64) {
+        if (flavor != DARWIN_HOST_VM_INFO64) return DARWIN_KERN_INVALID_ARGUMENT;
+        memset(buf, 0, 152);
+        mig_put_u32(buf + 0, free_pages); // free_count
+        mig_put_u32(buf + 4, used_pages); // active_count
+        *out_cnt = 38;
+        *out_bytes = 152;
+        return DARWIN_KERN_SUCCESS;
+    }
+    switch (flavor) {
+    case DARWIN_HOST_LOAD_INFO:
+        memset(buf, 0, 24);
+        *out_cnt = 6;
+        *out_bytes = 24;
+        return DARWIN_KERN_SUCCESS;
+    case DARWIN_HOST_VM_INFO:
+        memset(buf, 0, 60);
+        mig_put_u32(buf + 0, free_pages);
+        mig_put_u32(buf + 4, used_pages);
+        *out_cnt = 15;
+        *out_bytes = 60;
+        return DARWIN_KERN_SUCCESS;
+    case DARWIN_HOST_CPU_LOAD_INFO:
+        memset(buf, 0, 16);
+        mig_put_u32(buf + 8, 1); // CPU_STATE_IDLE
+        *out_cnt = 4;
+        *out_bytes = 16;
+        return DARWIN_KERN_SUCCESS;
+    default:
+        return DARWIN_KERN_INVALID_ARGUMENT;
+    }
+}
+
+static bool dispatch_mig_message(const struct guest_mig_env *env,
+                                 const uint8_t *req, size_t send_size,
+                                 uint32_t rcv_name,
+                                 uint8_t *reply, size_t rcv_size,
+                                 size_t *out_reply_len,
+                                 uint32_t *out_msgh_id,
+                                 int32_t *out_kr,
+                                 const char **out_op) {
+    if (!env || !req || !reply || send_size < 24 || !out_reply_len || !out_kr || !out_op)
+        return false;
+    uint32_t remote = mig_get_u32(req + 8);
+    uint32_t local = mig_get_u32(req + 12);
+    uint32_t msgh_id = mig_get_u32(req + 20);
+    uint32_t reply_port = rcv_name ? rcv_name : local;
+    uint32_t reply_id = msgh_id + 100;
+    if (out_msgh_id) *out_msgh_id = msgh_id;
+    *out_reply_len = 0;
+    *out_kr = DARWIN_KERN_SUCCESS;
+    uint8_t scratch[160];
+
+    if (env->host_port && remote == env->host_port) {
+        switch (msgh_id) {
+        case MIG_HOST_INFO: {
+            if (send_size < 40) { *out_kr = DARWIN_MIG_TYPE_ERROR; mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len); *out_op = "host_info"; return mig_append_trailer(reply, rcv_size, out_reply_len); }
+            uint32_t flavor = mig_get_u32(req + 32), req_cnt = mig_get_u32(req + 36);
+            uint32_t out_cnt = 0; size_t out_bytes = 0;
+            int32_t kr = mig_fill_host_info(flavor, scratch, &out_cnt, &out_bytes);
+            *out_op = "host_info";
+            if (kr != DARWIN_KERN_SUCCESS) {
+                *out_kr = kr;
+                mig_format_error(reply, reply_port, reply_id, kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            return mig_write_array_reply(reply, rcv_size, reply_port, reply_id, req_cnt,
+                                         out_cnt, scratch, out_bytes, out_reply_len, out_kr) &&
+                   mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_HOST_KERNEL_VERSION: {
+            size_t total = 36 + DARWIN_KERN_VERSION_MAX;
+            if (rcv_size < total || total > DARWIN_MIG_MAX_MSG) return false;
+            memset(reply, 0, total);
+            mig_put_header(reply, mig_simple_reply_bits(), (uint32_t)total, reply_port, reply_id);
+            mig_put_ndr(reply + 24);
+            mig_put_u32(reply + 32, DARWIN_KERN_SUCCESS);
+            memcpy(reply + 36, DARWIN_KERNEL_VERSION_STR, sizeof(DARWIN_KERNEL_VERSION_STR));
+            *out_reply_len = total;
+            *out_op = "host_kernel_version";
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_HOST_PAGE_SIZE: {
+            const size_t total = 48;
+            if (rcv_size < total) return false;
+            memset(reply, 0, total);
+            mig_put_header(reply, mig_simple_reply_bits(), (uint32_t)total, reply_port, reply_id);
+            mig_put_ndr(reply + 24);
+            mig_put_u32(reply + 32, DARWIN_KERN_SUCCESS);
+            mig_put_u64(reply + 40, (uint64_t)DARWIN_PAGE);
+            *out_reply_len = total;
+            *out_op = "host_page_size";
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_HOST_GET_CLOCK_SERVICE: {
+            if (send_size < 36 || !env->alloc_port) return false;
+            uint32_t clock_id = mig_get_u32(req + 32);
+            *out_op = "host_get_clock_service";
+            uint32_t *slot = clock_id == DARWIN_CALENDAR_CLOCK ? env->calendar_clock_port :
+                             clock_id == DARWIN_SYSTEM_CLOCK ? env->system_clock_port : NULL;
+            if (!slot) {
+                *out_kr = DARWIN_KERN_INVALID_ARGUMENT;
+                mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            if (!*slot) *slot = env->alloc_port(env->port_ctx);
+            if (rcv_size < 40) return false;
+            mig_format_port_reply(reply, reply_port, reply_id, *slot,
+                                  DARWIN_MACH_MSG_TYPE_MOVE_SEND, out_reply_len);
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_HOST_STATISTICS:
+        case MIG_HOST_STATISTICS64: {
+            bool is64 = msgh_id == MIG_HOST_STATISTICS64;
+            if (send_size < 40) return false;
+            uint32_t flavor = mig_get_u32(req + 32), req_cnt = mig_get_u32(req + 36);
+            uint32_t out_cnt = 0; size_t out_bytes = 0;
+            int32_t kr = mig_fill_host_stats(env, flavor, is64, scratch, &out_cnt, &out_bytes);
+            *out_op = is64 ? "host_statistics64" : "host_statistics";
+            if (kr != DARWIN_KERN_SUCCESS) {
+                *out_kr = kr;
+                mig_format_error(reply, reply_port, reply_id, kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            return mig_write_array_reply(reply, rcv_size, reply_port, reply_id, req_cnt,
+                                         out_cnt, scratch, out_bytes, out_reply_len, out_kr) &&
+                   mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        default:
+            return false;
+        }
+    }
+
+    if ((env->calendar_clock_port && *env->calendar_clock_port &&
+         remote == *env->calendar_clock_port) ||
+        (env->system_clock_port && *env->system_clock_port &&
+         remote == *env->system_clock_port)) {
+        bool is_cal = env->calendar_clock_port && remote == *env->calendar_clock_port;
+        switch (msgh_id) {
+        case MIG_CLOCK_GET_TIME: {
+            const size_t total = 44;
+            if (rcv_size < total) return false;
+            memset(reply, 0, total);
+            mig_put_header(reply, mig_simple_reply_bits(), (uint32_t)total, reply_port, reply_id);
+            mig_put_ndr(reply + 24);
+            mig_put_u32(reply + 32, DARWIN_KERN_SUCCESS);
+            mig_put_u32(reply + 36, (uint32_t)(is_cal ? env->rt_sec : env->mono_sec));
+            mig_put_u32(reply + 40, (uint32_t)(is_cal ? env->rt_nsec : env->mono_nsec));
+            *out_reply_len = total;
+            *out_op = "clock_get_time";
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_CLOCK_GET_ATTRIBUTES: {
+            if (send_size < 40) return false;
+            uint32_t flavor = mig_get_u32(req + 32), req_cnt = mig_get_u32(req + 36);
+            *out_op = "clock_get_attributes";
+            if (flavor != DARWIN_CLOCK_GET_TIME_RES) {
+                *out_kr = DARWIN_KERN_INVALID_ARGUMENT;
+                mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            mig_put_u32(scratch, 1000); // 1 microsecond resolution
+            return mig_write_array_reply(reply, rcv_size, reply_port, reply_id, req_cnt,
+                                         1, scratch, 4, out_reply_len, out_kr) &&
+                   mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        default:
+            return false;
+        }
+    }
+
+    if (remote == TASK_PORT) {
+        switch (msgh_id) {
+        case MIG_MACH_PORT_ALLOCATE: {
+            if (send_size < 36 || rcv_size < 40 || !env->alloc_port) return false;
+            uint32_t name = env->alloc_port(env->port_ctx);
+            memset(reply, 0, 40);
+            mig_put_header(reply, mig_simple_reply_bits(), 40, reply_port, reply_id);
+            mig_put_ndr(reply + 24);
+            mig_put_u32(reply + 32, DARWIN_KERN_SUCCESS);
+            mig_put_u32(reply + 36, name);
+            *out_reply_len = 40;
+            *out_op = "mach_port_allocate";
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_MACH_PORT_DESTROY:
+        case MIG_MACH_PORT_DEALLOCATE: {
+            if (send_size < 36 || rcv_size < 36) return false;
+            uint32_t name = mig_get_u32(req + 32);
+            bool is_dealloc = msgh_id == MIG_MACH_PORT_DEALLOCATE;
+            *out_op = is_dealloc ? "mach_port_deallocate" : "mach_port_destroy";
+            if (is_dealloc && env->thread_port && name == env->thread_port &&
+                env->thread_send_refs && *env->thread_send_refs) {
+                --(*env->thread_send_refs);
+            } else if (!name || (env->valid_port && !env->valid_port(env->port_ctx, name))) {
+                *out_kr = DARWIN_KERN_INVALID_NAME;
+            }
+            mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_MACH_PORT_MOD_REFS: {
+            if (send_size < 44 || rcv_size < 36) return false;
+            uint32_t name = mig_get_u32(req + 32);
+            uint32_t right = mig_get_u32(req + 36);
+            int32_t delta = (int32_t)mig_get_u32(req + 40);
+            *out_op = "mach_port_mod_refs";
+            if (!name || (env->valid_port && !env->valid_port(env->port_ctx, name))) {
+                *out_kr = DARWIN_KERN_INVALID_NAME;
+            } else if (env->thread_port && name == env->thread_port && right == 0 &&
+                       env->thread_send_refs) {
+                int64_t next = (int64_t)*env->thread_send_refs + delta;
+                if (next < 0 || next > UINT16_MAX) *out_kr = DARWIN_KERN_INVALID_RIGHT;
+                else *env->thread_send_refs = (uint32_t)next;
+            }
+            mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_MACH_PORT_INSERT_RIGHT: {
+            if (send_size < 52 || rcv_size < 36) return false;
+            uint32_t name = mig_get_u32(req + 48);
+            *out_op = "mach_port_insert_right";
+            if (!name || (env->valid_port && !env->valid_port(env->port_ctx, name)))
+                *out_kr = DARWIN_KERN_INVALID_NAME;
+            mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_TASK_INFO: {
+            if (send_size < 40) return false;
+            uint32_t flavor = mig_get_u32(req + 32), req_cnt = mig_get_u32(req + 36);
+            uint32_t out_cnt = 0; size_t out_bytes = 0;
+            uint64_t rss = env->vm ? (uint64_t)env->vm->total_bytes : 0;
+            uint64_t vsize = env->vm ? (uint64_t)(env->vm->end - env->vm->base) : 0;
+            *out_op = "task_info";
+            if (flavor == DARWIN_MACH_TASK_BASIC_INFO) {
+                memset(scratch, 0, 48);
+                mig_put_u64(scratch + 0, vsize);
+                mig_put_u64(scratch + 8, rss);
+                mig_put_u64(scratch + 16, rss);
+                mig_put_u32(scratch + 40, 1); // THREAD_POLICY_TIMESHARE
+                out_cnt = 12; out_bytes = 48;
+            } else if (flavor == DARWIN_TASK_BASIC_INFO_64) {
+                memset(scratch, 0, 40);
+                mig_put_u64(scratch + 4, vsize);
+                mig_put_u64(scratch + 12, rss);
+                mig_put_u32(scratch + 36, 1);
+                out_cnt = 10; out_bytes = 40;
+            } else if (flavor == DARWIN_TASK_THREAD_TIMES_INFO) {
+                memset(scratch, 0, 16);
+                out_cnt = 4; out_bytes = 16;
+            } else {
+                *out_kr = DARWIN_KERN_INVALID_ARGUMENT;
+                mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            return mig_write_array_reply(reply, rcv_size, reply_port, reply_id, req_cnt,
+                                         out_cnt, scratch, out_bytes, out_reply_len, out_kr) &&
+                   mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_TASK_GET_SPECIAL_PORT: {
+            if (send_size < 36 || rcv_size < 40) return false;
+            uint32_t which = mig_get_u32(req + 32);
+            uint32_t port = 0;
+            *out_op = "task_get_special_port";
+            if (which == DARWIN_TASK_KERNEL_PORT) port = TASK_PORT;
+            else if (which == DARWIN_TASK_HOST_NAME_PORT) port = env->host_port;
+            else if (which == DARWIN_TASK_BOOTSTRAP_PORT) port = 0;
+            else {
+                *out_kr = DARWIN_KERN_INVALID_ARGUMENT;
+                mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            mig_format_port_reply(reply, reply_port, reply_id, port,
+                                  DARWIN_MACH_MSG_TYPE_MOVE_SEND, out_reply_len);
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_SEMAPHORE_CREATE: {
+            if (send_size < 40 || rcv_size < 40 || !env->alloc_port) return false;
+            uint32_t sem_port = env->alloc_port(env->port_ctx);
+            *out_op = "semaphore_create";
+            mig_format_port_reply(reply, reply_port, reply_id, sem_port,
+                                  DARWIN_MACH_MSG_TYPE_MOVE_SEND, out_reply_len);
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        default:
+            return false;
+        }
+    }
+    return false;
 }
 
 static bool image_range_ok(const struct image *im, uint64_t addr, size_t len, bool write) {
@@ -1260,17 +1768,30 @@ static void describe_next_message(pid_t child, struct user_pt_regs r, uint32_t r
            (uint64_t)r.regs[2], (uint64_t)r.regs[3], (uint64_t)r.regs[4]);
     if ((r.regs[1] & 2) && r.regs[4] == reply_port)
         puts("Mach message receives on the allocated reply port");
-    // For a send, inspect only the fixed Darwin message header, never the
-    // message payload or the tracee's pointer in the controller address space.
-    uint32_t header[6];
-    if (!(r.regs[1] & 1) || r.regs[2] < sizeof(header)) return;
-    struct iovec local = {header, sizeof(header)};
-    struct iovec remote = {(void *)(uintptr_t)r.regs[0], sizeof(header)};
-    if (process_vm_readv(child, &local, 1, &remote, 1, 0) == sizeof(header) &&
-        header[1] >= sizeof(header) && header[1] <= r.regs[2])
-        printf("Mach message header: id=%" PRIu32 " remote=%" PRIu32 " local=%" PRIu32
-               "%s\n", header[5], header[2], header[3],
-               header[3] == reply_port ? " (allocated reply port)" : "");
+    // Inspect the Darwin message header and first 64 payload bytes without
+    // requiring msgh_size != 0 (XNU's mach_msg_send uses send_size in x2).
+    uint8_t msg[88];
+    if (!(r.regs[1] & DARWIN_MACH_SEND_MSG) || r.regs[2] < 24) return;
+    size_t want = r.regs[2] < sizeof(msg) ? (size_t)r.regs[2] : sizeof(msg);
+    struct iovec local = {msg, want};
+    struct iovec remote = {(void *)(uintptr_t)r.regs[0], want};
+    ssize_t got = process_vm_readv(child, &local, 1, &remote, 1, 0);
+    if (got < 24) return;
+    uint32_t bits = mig_get_u32(msg + 0);
+    uint32_t msize = mig_get_u32(msg + 4);
+    uint32_t rport = mig_get_u32(msg + 8);
+    uint32_t lport = mig_get_u32(msg + 12);
+    uint32_t vport = mig_get_u32(msg + 16);
+    uint32_t mid = mig_get_u32(msg + 20);
+    printf("Mach message header: bits=%#" PRIx32 " size=%" PRIu32 " remote=%" PRIu32
+           " local=%" PRIu32 " voucher=%" PRIu32 " id=%" PRIu32 "%s\n",
+           bits, msize, rport, lport, vport, mid,
+           lport == reply_port ? " (allocated reply port)" : "");
+    if (got > 24) {
+        printf("Mach message payload (%zd bytes):", got - 24);
+        for (ssize_t i = 24; i < got; ++i) printf(" %02x", msg[i]);
+        putchar('\n');
+    }
 }
 
 struct guest_thread {
@@ -1530,12 +2051,34 @@ static bool run_bounded_sequence(pid_t child, struct image dyld, struct user_pt_
 
 struct trap_counts {
     unsigned task_self, reply_port, host_self, thread_self, port_dealloc;
+    unsigned port_alloc, port_mod, sem_signal, mach_msg;
     unsigned vm_map, vm_alloc, vm_dealloc, vm_protect, madvise, gettimeofday;
     unsigned abs_time, cont_time, timebase, platform_set, platform_get;
     unsigned getpid, getppid, getuid, geteuid, getgid, getegid;
     unsigned issetugid, thread_selfid, csops, sysctl, sysctl_miss, getentropy;
     unsigned shared_region, reply_ports_issued, excl_runs, linear_blocks, total;
 };
+
+struct guest_port_ctx {
+    struct port_space *ports;
+    uint32_t reply_port;
+    uint32_t host_port;
+    uint32_t thread_port;
+    uint32_t calendar_clock_port;
+    uint32_t system_clock_port;
+};
+
+static uint32_t guest_alloc_port_cb(void *ctx) {
+    struct guest_port_ctx *p = (struct guest_port_ctx *)ctx;
+    return allocate_port(p->ports);
+}
+
+static bool guest_valid_port_cb(void *ctx, uint32_t name) {
+    const struct guest_port_ctx *p = (const struct guest_port_ctx *)ctx;
+    return name == TASK_PORT || name == p->reply_port ||
+           (p->host_port && name == p->host_port) ||
+           (name > TASK_PORT && name < p->ports->next);
+}
 
 static bool guest_zero_child(void *ctx, uintptr_t addr, size_t len) {
     pid_t child = *(const pid_t *)ctx;
@@ -1715,11 +2258,13 @@ static void log_trap_action(unsigned count, const char *region, uint64_t off, co
 
 static void print_trap_summary(const struct trap_counts *c) {
     printf("Allow-exec trap summary (dispatched=%u): task_self=%u reply_port=%u host_self=%u "
-           "thread_self=%u port_dealloc=%u vm=%u/%u/%u/%u madvise=%u gettimeofday=%u "
+           "thread_self=%u port_alloc=%u port_mod=%u port_dealloc=%u mach_msg=%u sem=%u "
+           "vm=%u/%u/%u/%u madvise=%u gettimeofday=%u "
            "abs_time=%u cont_time=%u timebase=%u platform=%u/%u "
            "pid=%u/%u uid=%u/%u gid=%u/%u issetugid=%u thread_selfid=%u csops=%u "
            "sysctl=%u (miss=%u) getentropy=%u shared_region=%u excl=%u linear=%u\n",
-           c->total, c->task_self, c->reply_port, c->host_self, c->thread_self, c->port_dealloc,
+           c->total, c->task_self, c->reply_port, c->host_self, c->thread_self,
+           c->port_alloc, c->port_mod, c->port_dealloc, c->mach_msg, c->sem_signal,
            c->vm_map, c->vm_alloc, c->vm_dealloc, c->vm_protect, c->madvise, c->gettimeofday,
            c->abs_time, c->cont_time, c->timebase, c->platform_set, c->platform_get,
            c->getpid, c->getppid, c->getuid, c->geteuid, c->getgid, c->getegid,
@@ -1731,6 +2276,7 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
                                      const struct trace_options *opts,
                                      struct user_pt_regs *r, struct guest_thread *thread,
                                      uint32_t reply_port, uint32_t *host_port,
+                                     uint32_t *calendar_clock_port, uint32_t *system_clock_port,
                                      struct port_space *ports, struct trap_counts *counts,
                                      unsigned fixture_pid) {
     uintptr_t trap_base = 0;
@@ -1908,6 +2454,134 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
             reply_mach(child, r, *host_port);
             snprintf(detail, sizeof(detail), "port=%u", *host_port);
             log_trap_action(counts->host_self, region, off, "host_self_trap", detail);
+            return true;
+        }
+        case -16:
+        case -24: {
+            bool is_construct = call.num == -24;
+            uint32_t target = (uint32_t)call.args[0];
+            uint64_t name_ptr = is_construct ? call.args[3] : call.args[2];
+            int kr = DARWIN_KERN_INVALID_TASK;
+            uint32_t name = 0;
+            if (target == TASK_PORT) {
+                name = allocate_port(ports);
+                kr = guest_copyout(child, opts, dyld, name_ptr, &name, sizeof(name))
+                         ? DARWIN_KERN_SUCCESS : DARWIN_KERN_INVALID_ADDRESS;
+            }
+            reply_mach(child, r, (uint64_t)(unsigned)kr);
+            ++counts->port_alloc;
+            snprintf(detail, sizeof(detail), "port=%u kr=%d", name, kr);
+            log_trap_action(counts->port_alloc, region, off,
+                            is_construct ? "mach_port_construct" : "mach_port_allocate", detail);
+            return true;
+        }
+        case -17: {
+            uint32_t task = (uint32_t)call.args[0], name = (uint32_t)call.args[1];
+            if (task != TASK_PORT) return false;
+            struct guest_port_ctx pctx = {ports, reply_port, *host_port, thread->port,
+                                          *calendar_clock_port, *system_clock_port};
+            int kr = guest_valid_port_cb(&pctx, name) ? DARWIN_KERN_SUCCESS : DARWIN_KERN_INVALID_NAME;
+            reply_mach(child, r, (uint64_t)(unsigned)kr);
+            ++counts->port_mod;
+            snprintf(detail, sizeof(detail), "port=%u kr=%d", name, kr);
+            log_trap_action(counts->port_mod, region, off, "mach_port_destroy", detail);
+            return true;
+        }
+        case -19: {
+            uint32_t task = (uint32_t)call.args[0], name = (uint32_t)call.args[1];
+            uint32_t right = (uint32_t)call.args[2];
+            int32_t delta = (int32_t)call.args[3];
+            if (task != TASK_PORT) return false;
+            struct guest_port_ctx pctx = {ports, reply_port, *host_port, thread->port,
+                                          *calendar_clock_port, *system_clock_port};
+            int kr = DARWIN_KERN_SUCCESS;
+            if (!guest_valid_port_cb(&pctx, name)) {
+                kr = DARWIN_KERN_INVALID_NAME;
+            } else if (thread->port && name == thread->port && right == 0) {
+                int64_t next = (int64_t)thread->send_refs + delta;
+                if (next < 0 || next > UINT16_MAX) kr = DARWIN_KERN_INVALID_RIGHT;
+                else thread->send_refs = (uint32_t)next;
+            }
+            reply_mach(child, r, (uint64_t)(unsigned)kr);
+            ++counts->port_mod;
+            snprintf(detail, sizeof(detail), "port=%u right=%u delta=%d kr=%d",
+                     name, right, delta, kr);
+            log_trap_action(counts->port_mod, region, off, "mach_port_mod_refs", detail);
+            return true;
+        }
+        case -21: {
+            uint32_t task = (uint32_t)call.args[0], name = (uint32_t)call.args[1];
+            if (task != TASK_PORT) return false;
+            struct guest_port_ctx pctx = {ports, reply_port, *host_port, thread->port,
+                                          *calendar_clock_port, *system_clock_port};
+            int kr = guest_valid_port_cb(&pctx, name) ? DARWIN_KERN_SUCCESS : DARWIN_KERN_INVALID_NAME;
+            reply_mach(child, r, (uint64_t)(unsigned)kr);
+            ++counts->port_mod;
+            snprintf(detail, sizeof(detail), "port=%u kr=%d", name, kr);
+            log_trap_action(counts->port_mod, region, off, "mach_port_insert_right", detail);
+            return true;
+        }
+        case -31:
+        case -32: {
+            uint64_t msg_addr = call.args[0];
+            uint32_t options = (uint32_t)call.args[1];
+            uint32_t send_size = (uint32_t)call.args[2];
+            uint32_t rcv_size = (uint32_t)call.args[3];
+            uint32_t rcv_name = (uint32_t)call.args[4];
+            uint64_t rcv_addr = (call.num == -32 && call.args[7]) ? call.args[7] : msg_addr;
+            if (!(options & DARWIN_MACH_SEND_MSG) || send_size < 24 || send_size > DARWIN_MIG_MAX_MSG)
+                return false;
+            if (rcv_size > DARWIN_MIG_MAX_MSG) rcv_size = DARWIN_MIG_MAX_MSG;
+            uint8_t req_buf[DARWIN_MIG_MAX_MSG], rep_buf[DARWIN_MIG_MAX_MSG];
+            if (!guest_copyin(child, opts, dyld, msg_addr, req_buf, send_size)) return false;
+            struct timespec rt = {0}, mono = {0};
+            clock_gettime(CLOCK_REALTIME, &rt);
+            clock_gettime(CLOCK_MONOTONIC, &mono);
+            struct guest_port_ctx pctx = {ports, reply_port, *host_port, thread->port,
+                                          *calendar_clock_port, *system_clock_port};
+            struct guest_mig_env env = {
+                .host_port = *host_port,
+                .thread_port = thread->port,
+                .calendar_clock_port = calendar_clock_port,
+                .system_clock_port = system_clock_port,
+                .thread_send_refs = &thread->send_refs,
+                .alloc_port = guest_alloc_port_cb,
+                .valid_port = guest_valid_port_cb,
+                .port_ctx = &pctx,
+                .vm = opts->vm,
+                .rt_sec = (int64_t)rt.tv_sec,
+                .rt_nsec = (int32_t)rt.tv_nsec,
+                .mono_sec = (int64_t)mono.tv_sec,
+                .mono_nsec = (int32_t)mono.tv_nsec,
+            };
+            size_t rep_len = 0;
+            uint32_t msgh_id = 0;
+            int32_t mig_kr = 0;
+            const char *op = "mig";
+            if (!dispatch_mig_message(&env, req_buf, send_size, rcv_name,
+                                      rep_buf, rcv_size, &rep_len, &msgh_id, &mig_kr, &op))
+                return false;
+            uint64_t mr = DARWIN_MACH_MSG_SUCCESS;
+            if (options & DARWIN_MACH_RCV_MSG) {
+                size_t copy_len = (rcv_size >= rep_len + 8 && rep_len + 8 <= DARWIN_MIG_MAX_MSG)
+                                      ? rep_len + 8 : rep_len;
+                if (!guest_copyout(child, opts, dyld, rcv_addr, rep_buf, copy_len))
+                    return false;
+            }
+            reply_mach(child, r, mr);
+            ++counts->mach_msg;
+            snprintf(detail, sizeof(detail), "id=%u op=%s remote=%u rep=%zu kr=%d",
+                     msgh_id, op, mig_get_u32(req_buf + 8), rep_len, mig_kr);
+            log_trap_action(counts->mach_msg, region, off, "mach_msg", detail);
+            return true;
+        }
+        case -36:
+        case -37: {
+            reply_mach(child, r, DARWIN_KERN_SUCCESS);
+            ++counts->sem_signal;
+            snprintf(detail, sizeof(detail), "sem=%u", (unsigned)call.args[0]);
+            log_trap_action(counts->sem_signal, region, off,
+                            call.num == -36 ? "semaphore_signal" : "semaphore_signal_all", detail);
             return true;
         }
         case -89: {
@@ -2159,7 +2833,7 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
     bool queried_region = false;
     const unsigned fixture_pid = opts->target ? opts->target->fixture_pid : 2;
     unsigned stats = 0, writes = 0, clocks = 0, pid_queries = 0;
-    uint32_t host_port = 0;
+    uint32_t host_port = 0, calendar_clock_port = 0, system_clock_port = 0;
     struct trap_counts counts = {0};
     enum { STATUS, CREDENTIALS, REGION, NEXT } event = STATUS;
     const char *labels[] = {"Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth", "Eleventh", "Twelfth", "Thirteenth"};
@@ -2551,7 +3225,8 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                 }
                 if (opts->allow_exec &&
                     dispatch_allow_exec_trap(child, dyld, opts, &r, &thread, reply_port,
-                                             &host_port, ports, &counts, fixture_pid)) {
+                                             &host_port, &calendar_clock_port, &system_clock_port,
+                                             ports, &counts, fixture_pid)) {
                     ++counts.total;
                     pending_step = true;
                     continue;
