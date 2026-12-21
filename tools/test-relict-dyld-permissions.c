@@ -92,6 +92,104 @@ static void check_darwin_call_and_sysctl(const struct image *dyld,
     puts("PASS: darwin_call decode, sysctl lookup/OID encoding, and guest range guards");
 }
 
+static bool has_exit(const struct excl_plan *p, uintptr_t target) {
+    for (unsigned i = 0; i < p->count; ++i)
+        if (p->exits[i] == target) return true;
+    return false;
+}
+
+static void check_exclusive_decoder(const struct image *cache) {
+    uintptr_t base = cache->segments[0].va + 0x100;
+    struct excl_plan plan;
+
+    // 32-bit LDAXR / CBNZ +0x10 / STXR / CBNZ -0x0c
+    const uint32_t seq32[] = {0x885ffc09, 0x35000089, 0x88097c08, 0x35ffffa9};
+    if (!decode_exclusive_sequence(seq32, 4, base, cache, &plan) ||
+        plan.count != 2 || plan.len_insns != 4 || !plan.has_retry ||
+        !has_exit(&plan, base + 0x10) || !has_exit(&plan, base + 0x14))
+        fail("seq32 exclusive decode");
+
+    // 64-bit LDAXR / CBNZ +0x10 / STLXR / CBNZ -0x0c
+    const uint32_t seq64[] = {0xc85fff49, 0xb5000089, 0xc809ff48, 0x35ffffa9};
+    if (!decode_exclusive_sequence(seq64, 4, base, cache, &plan) ||
+        plan.count != 2 || plan.len_insns != 4 || !plan.has_retry ||
+        !has_exit(&plan, base + 0x10) || !has_exit(&plan, base + 0x14))
+        fail("seq64 exclusive decode");
+
+    // Release LDXR / STLXR / CBNZ -0x08
+    const uint32_t rel[] = {0x885f7c01, 0x8809fc1f, 0x35ffffc9};
+    if (!decode_exclusive_sequence(rel, 3, base, cache, &plan) ||
+        plan.count != 1 || plan.len_insns != 3 || !plan.has_retry ||
+        !has_exit(&plan, base + 0x0c))
+        fail("release exclusive decode");
+
+    // Byte LDXRB / STLXRB / CBNZ -0x08
+    const uint32_t seqb[] = {0x085f7c09, 0x080afc08, 0x35ffffca};
+    if (!decode_exclusive_sequence(seqb, 3, base, cache, &plan) ||
+        plan.count != 1 || !has_exit(&plan, base + 0x0c))
+        fail("byte exclusive decode");
+
+    // CAS with CMP / B.NE early exit past loop end / DMB / STXR / CBNZ retry
+    const uint32_t cas[] = {
+        0x885ffc09, // ldaxr w9, [x0]
+        0x6b01013f, // cmp w9, w1
+        0x540000c1, // b.ne +0x18 (base + 0x20)
+        0xd5033bbf, // dmb ish
+        0x880a7c02, // stxr w10, w2, [x0]
+        0x35ffff6a, // cbnz w10, -0x14 (base)
+    };
+    if (!decode_exclusive_sequence(cas, 6, base, cache, &plan) ||
+        plan.count != 2 || plan.len_insns != 6 || !plan.has_retry ||
+        !has_exit(&plan, base + 0x18) || !has_exit(&plan, base + 0x20))
+        fail("cas exclusive decode");
+
+    // Single-attempt exclusive helper stopping before RET
+    const uint32_t weak[] = {
+        0x885ffc09, // ldaxr w9, [x0]
+        0x11000529, // add w9, w9, #1
+        0x880afc09, // stlxr w10, w9, [x0]
+        0x2a0a03e0, // mov w0, w10
+        0xd65f03c0, // ret
+    };
+    if (!decode_exclusive_sequence(weak, 5, base, cache, &plan) ||
+        plan.count != 1 || plan.len_insns != 4 || plan.has_retry ||
+        !has_exit(&plan, base + 0x10))
+        fail("single-attempt exclusive decode");
+
+    // TBNZ early exit (+0x10 -> base + 0x14)
+    const uint32_t tb[] = {0x885ffc09, 0x37000089, 0x88097c08, 0x35ffffa9};
+    if (!decode_exclusive_sequence(tb, 4, base, cache, &plan) ||
+        plan.count != 2 || !has_exit(&plan, base + 0x10) || !has_exit(&plan, base + 0x14))
+        fail("tbnz exclusive decode");
+
+    // Negative cases: LDAR, SVC, MRS TPIDRRO_EL0, BL, out-of-range exit, >4 exits
+    const uint32_t ldar[] = {0x88dffc09, 0x88097c08, 0x35ffffc9};
+    const uint32_t with_svc[] = {0x885ffc09, 0xd4001001, 0x88097c08, 0x35ffffa9};
+    const uint32_t with_mrs[] = {0x885ffc09, 0xd53bd060, 0x88097c08, 0x35ffffa9};
+    const uint32_t with_bl[] = {0x885ffc09, 0x94000004, 0x88097c08, 0x35ffffa9};
+    const uint32_t too_many[] = {
+        0x885ffc09, // 0
+        0x35000109, // 4 -> +0x24
+        0x35000129, // 8 -> +0x2c
+        0x35000149, // c -> +0x34
+        0x35000169, // 10 -> +0x3c
+        0x88097c08, // 14
+        0x35ffff49, // 18 -> 0, fallthrough +0x1c (5 total exits)
+    };
+    if (decode_exclusive_sequence(ldar, 3, base, cache, &plan) ||
+        decode_exclusive_sequence(with_svc, 4, base, cache, &plan) ||
+        decode_exclusive_sequence(with_mrs, 4, base, cache, &plan) ||
+        decode_exclusive_sequence(with_bl, 4, base, cache, &plan) ||
+        decode_exclusive_sequence(too_many, 7, base, cache, &plan))
+        fail("exclusive decoder accepted unsafe sequence");
+
+    const uint32_t oob[] = {0x885ffc09, 0x3507ffa9, 0x88097c08, 0x35ffffa9};
+    if (decode_exclusive_sequence(oob, 4, base, cache, &plan))
+        fail("exclusive decoder accepted out-of-image exit");
+
+    puts("PASS: exclusive sequence decoder (loops, single-attempt, CLREX/DMB/TBNZ, rejections)");
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) fail("expected launchd, dyld and cache fixture paths");
     page = sysconf(_SC_PAGESIZE);
@@ -137,6 +235,7 @@ int main(int argc, char **argv) {
     check_permissions(exec_cache.segments[1].va, "rw-p");
     check_permissions(exec_cache.segments[2].va, "r--p");
     check_darwin_call_and_sysctl(&dyld, &exec_cache, &exec_launchd);
+    check_exclusive_decoder(&exec_cache);
     // Inspection mode must still strip PROT_EXEC even if allow_exec is passed.
     munmap((void *)exec_launchd.base, exec_launchd.high - exec_launchd.low);
     struct image inspected_exec = map_macho(argv[1], SYSTEM_MAIN, true, true);

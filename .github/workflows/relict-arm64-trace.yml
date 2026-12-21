@@ -43,22 +43,13 @@ jobs:
             unzip
           sudo ldconfig
 
-      - name: Compile probe and permissions test natively on ARM64
+      - name: Compile probe and run ARM64 seccomp/unit tests
         run: |
           uname -m
-          cc --version | head -n 1
-          cc -std=c11 -Wall -Wextra -Werror -O2 tools/relict-dyld-probe.c -o "$PROBE_BIN"
-          cc -std=c11 -Wall -Wextra -Werror -O2 tools/test-relict-dyld-permissions.c -o "$PERMS_BIN"
-
-      - name: Run ARM64 seccomp filter and core unit tests
-        run: |
-          "$PROBE_BIN" --check-filter
-          python3 -B tools/test-relict-dyld-map.py "$PROBE_BIN" "$PERMS_BIN"
-          python3 -B tools/test-verify-macho-signature.py
-          python3 -B tools/test-relict-cache-integrity.py
-          python3 -B tools/test-relict-apple-manifest.py
-          python3 -B tools/test-relict-firmware-preflight.py
-          python3 -B tools/test-check-relict-dyld-trace.py
+          mkdir -p /tmp/relict-build
+          bash tools/relict-build-test.sh --skip-cms --out-dir /tmp/relict-build
+          ln -sf /tmp/relict-build/relict-dyld-probe "$PROBE_BIN"
+          ln -sf /tmp/relict-build/relict-dyld-perms "$PERMS_BIN"
 
       - name: Run synthetic Apple CMS policy test
         id: cms-test

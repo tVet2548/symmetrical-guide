@@ -1,0 +1,54 @@
+name: Relict Build & Test (x86_64 + ARM64)
+
+on:
+  push:
+    paths:
+      - 'tools/**'
+      - 'relict-shim/**'
+      - 'core-sandbox/**'
+      - 'docs/**'
+      - '.github/workflows/relict-*.yml'
+  pull_request:
+    paths:
+      - 'tools/**'
+      - 'relict-shim/**'
+      - 'core-sandbox/**'
+      - 'docs/**'
+      - '.github/workflows/relict-*.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            openssl \
+            python3 \
+            python3-cryptography
+
+      - name: Run unified Relict C & Python build/tests
+        run: bash tools/relict-build-test.sh --require-cms
+
+      - name: Run Rust relict-shim host tests
+        if: matrix.runner == 'ubuntu-24.04'
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          cargo test --locked --manifest-path relict-shim/Cargo.toml --features fixture

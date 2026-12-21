@@ -587,6 +587,155 @@ static struct darwin_call decode_darwin_call(uint64_t x16, const uint64_t regs[8
     memcpy(call.args, regs, sizeof(call.args));
     return call;
 }
+
+#define MAX_EXCL_EXITS 4
+#define MAX_EXCL_INSNS 16
+
+struct excl_plan {
+    uintptr_t exits[MAX_EXCL_EXITS];
+    unsigned count;
+    unsigned len_insns;
+    bool has_retry;
+};
+
+static int64_t a64_sign_ext(uint32_t val, unsigned bits) {
+    uint32_t sign = UINT32_C(1) << (bits - 1);
+    return (int64_t)(int32_t)((val ^ sign) - sign);
+}
+
+static bool a64_add_exit(struct excl_plan *plan, uintptr_t base_pc, uintptr_t target) {
+    if (target == base_pc || (target & 3)) return false;
+    for (unsigned i = 0; i < plan->count; ++i) {
+        if (plan->exits[i] == target) return true;
+    }
+    if (plan->count >= MAX_EXCL_EXITS) return false;
+    plan->exits[plan->count++] = target;
+    return true;
+}
+
+static bool a64_decode_branch(uint32_t op, uintptr_t pc, uintptr_t *target, bool *conditional) {
+    int64_t off = 0;
+    if ((op & UINT32_C(0xfc000000)) == UINT32_C(0x14000000)) {
+        off = a64_sign_ext(op & UINT32_C(0x03ffffff), 26) * 4;
+        *conditional = false;
+    } else if ((op & UINT32_C(0xff000010)) == UINT32_C(0x54000000)) {
+        off = a64_sign_ext((op >> 5) & UINT32_C(0x7ffff), 19) * 4;
+        *conditional = true;
+    } else if ((op & UINT32_C(0x7e000000)) == UINT32_C(0x34000000)) {
+        off = a64_sign_ext((op >> 5) & UINT32_C(0x7ffff), 19) * 4;
+        *conditional = true;
+    } else if ((op & UINT32_C(0x7e000000)) == UINT32_C(0x36000000)) {
+        off = a64_sign_ext((op >> 5) & UINT32_C(0x3fff), 14) * 4;
+        *conditional = true;
+    } else {
+        return false;
+    }
+    if (off < 0) {
+        uint64_t mag = (uint64_t)(-off);
+        if (mag > pc) return false;
+        *target = pc - (uintptr_t)mag;
+    } else {
+        uint64_t mag = (uint64_t)off;
+        if (mag > UINTPTR_MAX - pc) return false;
+        *target = pc + (uintptr_t)mag;
+    }
+    return true;
+}
+
+static bool a64_safe_excl_sys(uint32_t op) {
+    return op == UINT32_C(0xd503201f) ||                  // NOP
+           (op & UINT32_C(0xfffff0ff)) == UINT32_C(0xd503305f) || // CLREX
+           (op & UINT32_C(0xfffff0ff)) == UINT32_C(0xd503309f) || // DSB
+           (op & UINT32_C(0xfffff0ff)) == UINT32_C(0xd50330bf) || // DMB
+           (op & UINT32_C(0xfffff0ff)) == UINT32_C(0xd50330df);   // ISB
+}
+
+// Decode a bounded A64 load-exclusive/store-exclusive block (either a
+// self-contained LDXR..STXR..retry loop or a single-attempt LDXR..STXR ending
+// before the next branch/call/return/system op) without modifying guest text.
+static bool decode_exclusive_sequence(const uint32_t *insns, size_t avail,
+                                      uintptr_t base_pc, const struct image *image,
+                                      struct excl_plan *out) {
+    if (!insns || !avail || !image || !out || (base_pc & 3)) return false;
+    // Bit 23 (o2) == 0 excludes non-exclusive LDAR/LDAPR/STLR.
+    if ((insns[0] & UINT32_C(0x3fc00000)) != UINT32_C(0x08400000)) return false;
+    size_t limit = avail < MAX_EXCL_INSNS ? avail : MAX_EXCL_INSNS;
+    uintptr_t pending[MAX_EXCL_EXITS * 2];
+    unsigned n_pending = 0;
+    bool saw_stxr = false, finished = false, has_retry = false;
+    uintptr_t end_pc = 0;
+
+    for (size_t i = 0; i < limit; ++i) {
+        uint32_t op = insns[i];
+        uintptr_t cur_pc = base_pc + i * 4;
+        if ((op & UINT32_C(0x3fc00000)) == UINT32_C(0x08000000)) {
+            saw_stxr = true;
+            continue;
+        }
+        if ((op & UINT32_C(0x3fc00000)) == UINT32_C(0x08400000)) {
+            if (saw_stxr) {
+                end_pc = cur_pc;
+                if (n_pending >= MAX_EXCL_EXITS * 2) return false;
+                pending[n_pending++] = end_pc;
+                finished = true;
+                break;
+            }
+            continue;
+        }
+        uintptr_t target = 0;
+        bool conditional = false;
+        if (a64_decode_branch(op, cur_pc, &target, &conditional)) {
+            if (target >= base_pc && target <= cur_pc) {
+                if (saw_stxr && target == base_pc) {
+                    has_retry = true;
+                    end_pc = cur_pc + 4;
+                    if (conditional) {
+                        if (n_pending >= MAX_EXCL_EXITS * 2) return false;
+                        pending[n_pending++] = end_pc;
+                    }
+                    finished = true;
+                    break;
+                }
+                return false;
+            }
+            if (saw_stxr && !conditional) {
+                if (n_pending >= MAX_EXCL_EXITS * 2) return false;
+                pending[n_pending++] = target;
+                end_pc = cur_pc + 4;
+                finished = true;
+                break;
+            }
+            if (!conditional || n_pending >= MAX_EXCL_EXITS * 2) return false;
+            pending[n_pending++] = target;
+            continue;
+        }
+        if ((op & UINT32_C(0x1c000000)) == UINT32_C(0x14000000)) {
+            if (a64_safe_excl_sys(op)) continue;
+            if (saw_stxr) {
+                end_pc = cur_pc;
+                if (n_pending >= MAX_EXCL_EXITS * 2) return false;
+                pending[n_pending++] = end_pc;
+                finished = true;
+                break;
+            }
+            return false;
+        }
+    }
+    if (!saw_stxr || !finished || end_pc <= base_pc) return false;
+
+    struct excl_plan plan = {0};
+    plan.len_insns = (unsigned)((end_pc - base_pc) / 4);
+    plan.has_retry = has_retry;
+    for (unsigned i = 0; i < n_pending; ++i) {
+        uintptr_t t = pending[i];
+        if (t > base_pc && t < end_pc) continue;
+        if (!exec_contains(*image, t, 4)) return false;
+        if (!a64_add_exit(&plan, base_pc, t)) return false;
+    }
+    if (!plan.count) return false;
+    *out = plan;
+    return true;
+}
 #endif
 
 #ifdef __aarch64__
@@ -1053,8 +1202,44 @@ struct trap_counts {
     unsigned abs_time, cont_time, timebase, platform_set, platform_get;
     unsigned getpid, getppid, getuid, geteuid, getgid, getegid;
     unsigned issetugid, thread_selfid, csops, sysctl, sysctl_miss, getentropy;
-    unsigned shared_region, reply_ports_issued, total;
+    unsigned shared_region, reply_ports_issued, excl_runs, linear_blocks, total;
 };
+
+static bool run_exclusive_sequence(pid_t child, const struct image *image,
+                                   const char *region, uintptr_t region_base,
+                                   struct user_pt_regs *r, struct trap_counts *counts) {
+    uintptr_t pc = r->pc;
+    if (!image || (pc & 3) || !exec_contains(*image, pc, 8)) return false;
+    uint32_t insns[MAX_EXCL_INSNS];
+    size_t avail = 0;
+    while (avail < MAX_EXCL_INSNS && exec_contains(*image, pc + avail * 4, 4)) {
+        insns[avail] = u32((const uint8_t *)(pc + avail * 4));
+        ++avail;
+    }
+    struct excl_plan plan;
+    if (!decode_exclusive_sequence(insns, avail, pc, image, &plan)) return false;
+    uintptr_t from_off = pc - region_base;
+    run_to_exits(child, r, plan.exits, plan.count);
+    ++counts->excl_runs;
+    if (counts->excl_runs <= 16)
+        printf("Exclusive exit: %s+%#" PRIx64 " -> %s+%#" PRIx64 " (insns=%u exits=%u%s)\n",
+               region, (uint64_t)from_off, region, (uint64_t)(r->pc - region_base),
+               plan.len_insns, plan.count, plan.has_retry ? " retry" : "");
+    else if (counts->excl_runs == 17)
+        printf("Exclusive exit: %s+%#" PRIx64 " (further repeats silenced)\n",
+               region, (uint64_t)from_off);
+    return true;
+}
+
+static void dump_stall_insns(FILE *out, const struct image *image, const char *region,
+                             uintptr_t region_base, uintptr_t pc) {
+    if (!image || !region || (pc & 3) || !exec_contains(*image, pc, 4)) return;
+    fprintf(out, "Stall instructions at %s+%#" PRIx64 " (pc=%#" PRIx64 "):",
+            region, (uint64_t)(pc - region_base), (uint64_t)pc);
+    for (unsigned i = 0; i < 8 && exec_contains(*image, pc + i * 4, 4); ++i)
+        fprintf(out, " %08" PRIx32, u32((const uint8_t *)(pc + i * 4)));
+    fputc('\n', out);
+}
 
 static bool guest_copyin(pid_t child, const struct trace_options *opts,
                          const struct image *dyld, uint64_t addr, void *buf, size_t len) {
@@ -1171,12 +1356,12 @@ static void print_trap_summary(const struct trap_counts *c) {
     printf("Allow-exec trap summary (dispatched=%u): task_self=%u reply_port=%u host_self=%u "
            "thread_self=%u port_dealloc=%u abs_time=%u cont_time=%u timebase=%u platform=%u/%u "
            "pid=%u/%u uid=%u/%u gid=%u/%u issetugid=%u thread_selfid=%u csops=%u "
-           "sysctl=%u (miss=%u) getentropy=%u shared_region=%u\n",
+           "sysctl=%u (miss=%u) getentropy=%u shared_region=%u excl=%u linear=%u\n",
            c->total, c->task_self, c->reply_port, c->host_self, c->thread_self, c->port_dealloc,
            c->abs_time, c->cont_time, c->timebase, c->platform_set, c->platform_get,
            c->getpid, c->getppid, c->getuid, c->geteuid, c->getgid, c->getegid,
            c->issetugid, c->thread_selfid, c->csops, c->sysctl, c->sysctl_miss,
-           c->getentropy, c->shared_region);
+           c->getentropy, c->shared_region, c->excl_runs, c->linear_blocks);
 }
 
 static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
@@ -1532,6 +1717,8 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
     const bool large_job = opts->target && opts->target->large_job;
     const bool phases = large_job && known_phases(dyld);
     bool entered_cache = false, entered_main = false;
+    uintptr_t last_sample_pc = 0;
+    unsigned same_sample_count = 0;
     const unsigned budget = opts->allow_exec ? 1572864 : opts->system_main ? 786432 : opts->diagnostic ? 196608 : 65536;
     const struct image *exec_cache = opts->allow_exec ? opts->cache : NULL;
     const struct image *exec_main = opts->allow_exec ? opts->system_main : NULL;
@@ -1584,10 +1771,21 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                      : "execution left dyld text before the observation boundary");
         }
         bool in_dyld = pc_base == dyld->base && !strcmp(pc_region, "dyld");
-        if (opts->diagnostic && step && step % 32768 == 0)
+        const struct image *pc_image =
+            in_dyld ? dyld :
+            (exec_cache && pc_base == exec_cache->base) ? exec_cache : exec_main;
+        if (opts->diagnostic && step && step % 32768 == 0) {
             printf("Trace step=%u %s+%#" PRIx64 " x0=%#" PRIx64 " x1=%#" PRIx64 "\n",
                    step, pc_region, (uint64_t)(r.pc - pc_base),
                    (uint64_t)r.regs[0], (uint64_t)r.regs[1]);
+            if (r.pc == last_sample_pc) {
+                if (++same_sample_count == 3)
+                    dump_stall_insns(stdout, pc_image, pc_region, pc_base, r.pc);
+            } else {
+                last_sample_pc = r.pc;
+                same_sample_count = 1;
+            }
+        }
         if (in_dyld) {
             if (phases && !pending_step && trace_binding(child, dyld, &r)) continue;
             if (large_job && !pending_step && scan_image_states(child, dyld, &r)) {
@@ -1601,10 +1799,15 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                            lookups, (uint64_t)(r.pc - dyld->base), step);
                 continue;
             }
-            if (large_job && !pending_step && run_linear(child, dyld, &r)) {
-                ++blocks;
-                continue;
-            }
+        }
+        if ((opts->allow_exec || (opts->diagnostic && in_dyld)) && !pending_step &&
+            run_exclusive_sequence(child, pc_image, pc_region, pc_base, &r, &counts)) {
+            continue;
+        }
+        if ((large_job || opts->allow_exec) && !pending_step && run_linear(child, pc_image, &r)) {
+            ++counts.linear_blocks;
+            if (in_dyld) ++blocks;
+            continue;
         }
         if (emulate_thread_pointer_read(&r, u32((const uint8_t *)(uintptr_t)r.pc), thread)) {
             write_regs(child, &r);
@@ -1899,6 +2102,15 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
         r = read_regs(child);
     }
     if (opts->allow_exec) print_trap_summary(&counts);
+    fflush(stdout);
+    uintptr_t stall_base = 0;
+    const char *stall_region = exec_region_name(r.pc, 4, dyld, exec_cache, exec_main,
+                                                opts->target, &stall_base);
+    const struct image *stall_img =
+        !stall_region ? NULL :
+        stall_base == dyld->base && !strcmp(stall_region, "dyld") ? dyld :
+        (exec_cache && stall_base == exec_cache->base) ? exec_cache : exec_main;
+    dump_stall_insns(stderr, stall_img, stall_region, stall_base, r.pc);
     fprintf(stderr, "Trace limit: steps=%u pc=%#" PRIx64 " lr=%#" PRIx64 "\n",
             budget, (uint64_t)r.pc, (uint64_t)r.regs[30]);
     return false;
