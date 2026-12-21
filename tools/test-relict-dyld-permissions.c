@@ -539,6 +539,83 @@ static void check_mig_server(void) {
     puts("PASS: Mach IPC/MIG server (host_info/stats/version/page_size/clocks/ports/task/sem)");
 }
 
+static void check_pending_step_and_bsd_helpers(void) {
+    uint64_t exp_regs[31] = {0}, act_regs[31] = {0};
+    for (unsigned i = 0; i < 31; ++i) exp_regs[i] = act_regs[i] = 0x1000u + i;
+    struct pending_step_diff d = {0};
+
+    // Identical state and SSBS (bit 12) normalization pass.
+    if (!check_pending_step_regs(0x18097f540, 0xff0000, 0x60000000, exp_regs,
+                                 0x18097f540, 0xff0000, 0x60000000, act_regs, &d) ||
+        d.pc_changed || d.sp_changed || d.pstate_xor || d.pstate_bad_xor || d.regs_mask)
+        fail("identical pending step state rejected");
+    if (!check_pending_step_regs(0x18097f540, 0xff0000, 0x60000000, exp_regs,
+                                 0x18097f540, 0xff0000, 0x60001000, act_regs, &d) ||
+        d.pstate_xor != 0x1000 || d.pstate_bad_xor != 0)
+        fail("SSBS bit 12 normalization should be accepted");
+
+    // PC, SP, NZCV, non-SSBS PSTATE, and general registers must fail with exact diff.
+    if (check_pending_step_regs(0x18097f540, 0xff0000, 0x60000000, exp_regs,
+                                0x18097f544, 0xff0000, 0x60000000, act_regs, &d) ||
+        !d.pc_changed)
+        fail("PC drift not flagged");
+    if (check_pending_step_regs(0x18097f540, 0xff0000, 0x60000000, exp_regs,
+                                0x18097f540, 0xff0010, 0x60000000, act_regs, &d) ||
+        !d.sp_changed)
+        fail("SP drift not flagged");
+    if (check_pending_step_regs(0x18097f540, 0xff0000, 0x60000000, exp_regs,
+                                0x18097f540, 0xff0000, 0x20000000, act_regs, &d) ||
+        d.pstate_bad_xor != 0x40000000)
+        fail("NZCV drift not flagged");
+    if (check_pending_step_regs(0x18097f540, 0xff0000, 0x60000000, exp_regs,
+                                0x18097f540, 0xff0000, 0x61000000, act_regs, &d) ||
+        d.pstate_bad_xor != 0x01000000)
+        fail("DIT/non-SSBS pstate drift not flagged");
+    act_regs[0] = 0xdead;
+    act_regs[30] = 0xbeef;
+    if (check_pending_step_regs(0x18097f540, 0xff0000, 0x60000000, exp_regs,
+                                0x18097f540, 0xff0000, 0x60000000, act_regs, &d) ||
+        d.regs_mask != ((UINT32_C(1) << 0) | (UINT32_C(1) << 30)))
+        fail("x0/x30 drift mask mismatch");
+
+    // XNU sigprocmask semantics: SIGKILL (bit 8) and SIGSTOP (bit 16) cannot be blocked.
+    uint32_t mask = 0, old = 0;
+    if (guest_sigprocmask_apply(&mask, DARWIN_SIG_BLOCK, true, 0xffffffffu, &old) ||
+        old != 0 || (mask & (uint32_t)DARWIN_SIGCANTMASK) != 0 ||
+        mask != ~(uint32_t)DARWIN_SIGCANTMASK)
+        fail("sigprocmask SIG_BLOCK invariant failed");
+    if (guest_sigprocmask_apply(&mask, DARWIN_SIG_UNBLOCK, true, 0x00000001u, &old) ||
+        old != ~(uint32_t)DARWIN_SIGCANTMASK || (mask & 1u) != 0)
+        fail("sigprocmask SIG_UNBLOCK failed");
+    if (guest_sigprocmask_apply(&mask, DARWIN_SIG_SETMASK, false, 0x1234u, &old) ||
+        (old & 1u) != 0 || mask != old)
+        fail("sigprocmask read-only query failed");
+    if (guest_sigprocmask_apply(&mask, 99, true, 0, &old) != DARWIN_EINVAL)
+        fail("sigprocmask invalid how not rejected");
+    if (guest_sigprocmask_apply(&mask, DARWIN_SIG_SETMASK, true, 0x10101u, &old) ||
+        mask != 0x1u)
+        fail("sigprocmask SIG_SETMASK failed to strip SIGKILL/SIGSTOP");
+
+    // Mach kern_return_t -> Darwin BSD errno mapping.
+    if (guest_vm_errno_from_kr(DARWIN_KERN_SUCCESS) != 0 ||
+        guest_vm_errno_from_kr(DARWIN_KERN_PROTECTION_FAILURE) != DARWIN_EACCES ||
+        guest_vm_errno_from_kr(DARWIN_KERN_NO_SPACE) != DARWIN_ENOMEM ||
+        guest_vm_errno_from_kr(DARWIN_KERN_INVALID_ADDRESS) != DARWIN_EINVAL ||
+        guest_vm_errno_from_kr(DARWIN_KERN_INVALID_ARGUMENT) != DARWIN_EINVAL)
+        fail("guest_vm_errno_from_kr mapping mismatch");
+
+    // Darwin call decode for newly handled BSD syscalls.
+    uint64_t bsd_args[8] = {1, 2, 3, 0x1002, UINT64_C(0xffffffff), 0, 0, 0};
+    struct darwin_call c = decode_darwin_call(48, bsd_args);
+    if (c.kind != CALL_BSD || c.num != 48) fail("sigprocmask decode");
+    c = decode_darwin_call(74, bsd_args);
+    if (c.kind != CALL_BSD || c.num != 74) fail("mprotect decode");
+    c = decode_darwin_call(197, bsd_args);
+    if (c.kind != CALL_BSD || c.num != 197) fail("mmap decode");
+
+    puts("PASS: pending_step diff checks, sigprocmask rules, and VM errno mapping");
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) fail("expected launchd, dyld and cache fixture paths");
     page = sysconf(_SC_PAGESIZE);
@@ -587,6 +664,7 @@ int main(int argc, char **argv) {
     check_exclusive_decoder(&exec_cache);
     check_guest_vm(&dyld);
     check_mig_server();
+    check_pending_step_and_bsd_helpers();
     // Inspection mode must still strip PROT_EXEC even if allow_exec is passed.
     munmap((void *)exec_launchd.base, exec_launchd.high - exec_launchd.low);
     struct image inspected_exec = map_macho(argv[1], SYSTEM_MAIN, true, true);

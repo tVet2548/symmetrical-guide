@@ -36,10 +36,12 @@ struct image {
 static long page;
 
 static void fail(const char *message) {
+    fflush(stdout);
     fprintf(stderr, "FAIL: %s\n", message);
     exit(1);
 }
 static void sysfail(const char *message) {
+    fflush(stdout);
     perror(message);
     exit(1);
 }
@@ -422,6 +424,7 @@ enum {
     DARWIN_ENOENT = 2,
     DARWIN_EIO = 5,
     DARWIN_ENOMEM = 12,
+    DARWIN_EACCES = 13,
     DARWIN_EFAULT = 14,
     DARWIN_EINVAL = 22,
     DARWIN_KERN_SUCCESS = 0,
@@ -441,6 +444,14 @@ enum {
     DARWIN_VM_FLAGS_FIXED = 0x0,
     DARWIN_VM_FLAGS_ANYWHERE = 0x1,
     DARWIN_VM_FLAGS_OVERWRITE = 0x4000,
+    DARWIN_MAP_SHARED = 0x0001,
+    DARWIN_MAP_PRIVATE = 0x0002,
+    DARWIN_MAP_FIXED = 0x0010,
+    DARWIN_MAP_ANON = 0x1000,
+    DARWIN_SIG_BLOCK = 1,
+    DARWIN_SIG_UNBLOCK = 2,
+    DARWIN_SIG_SETMASK = 3,
+    DARWIN_SIGCANTMASK = (1u << 8) | (1u << 16), // SIGKILL (9), SIGSTOP (17)
     GUEST_VM_ARENA_SIZE = 64 * 1024 * 1024,
     GUEST_VM_MAX_REGIONS = 256,
     DARWIN_MAX_BOOTSTRAP_REPLY_PORTS = 256,
@@ -797,6 +808,67 @@ static int guest_vm_protect(struct guest_vm_arena *vm, uint64_t addr, uint64_t r
         break;
     }
     return DARWIN_KERN_SUCCESS;
+}
+
+struct pending_step_diff {
+    bool pc_changed;
+    bool sp_changed;
+    uint64_t pstate_xor;
+    uint64_t pstate_bad_xor;
+    uint32_t regs_mask;
+};
+
+// Linux arm64 can normalize SSBS (bit 12) across ptrace stops.
+// All other PSTATE bits, PC, SP, and x0..x30 must remain unchanged.
+static bool check_pending_step_regs(uint64_t exp_pc, uint64_t exp_sp, uint64_t exp_pstate,
+                                    const uint64_t exp_regs[31],
+                                    uint64_t act_pc, uint64_t act_sp, uint64_t act_pstate,
+                                    const uint64_t act_regs[31],
+                                    struct pending_step_diff *out) {
+    struct pending_step_diff d = {
+        .pc_changed = act_pc != exp_pc,
+        .sp_changed = act_sp != exp_sp,
+        .pstate_xor = act_pstate ^ exp_pstate,
+        .pstate_bad_xor = (act_pstate ^ exp_pstate) & ~UINT64_C(0x1000),
+        .regs_mask = 0,
+    };
+    for (unsigned i = 0; i < 31; ++i) {
+        if (act_regs[i] != exp_regs[i]) d.regs_mask |= UINT32_C(1) << i;
+    }
+    if (out) *out = d;
+    return !d.pc_changed && !d.sp_changed && !d.pstate_bad_xor && !d.regs_mask;
+}
+
+static int guest_vm_errno_from_kr(int kr) {
+    switch (kr) {
+    case DARWIN_KERN_SUCCESS: return 0;
+    case DARWIN_KERN_PROTECTION_FAILURE: return DARWIN_EACCES;
+    case DARWIN_KERN_NO_SPACE: return DARWIN_ENOMEM;
+    case DARWIN_KERN_INVALID_ADDRESS:
+    case DARWIN_KERN_INVALID_ARGUMENT:
+    default: return DARWIN_EINVAL;
+    }
+}
+
+static int guest_sigprocmask_apply(uint32_t *cur_mask, int how, bool has_new,
+                                   uint32_t new_mask, uint32_t *out_old) {
+    if (!cur_mask) return DARWIN_EINVAL;
+    if (out_old) *out_old = *cur_mask;
+    if (!has_new) return 0;
+    uint32_t masked = new_mask & ~DARWIN_SIGCANTMASK;
+    switch (how) {
+    case DARWIN_SIG_BLOCK:
+        *cur_mask |= masked;
+        return 0;
+    case DARWIN_SIG_UNBLOCK:
+        *cur_mask &= ~masked;
+        return 0;
+    case DARWIN_SIG_SETMASK:
+        *cur_mask = masked;
+        return 0;
+    default:
+        return DARWIN_EINVAL;
+    }
 }
 
 static uint32_t mig_get_u32(const uint8_t *p) {
@@ -1796,7 +1868,7 @@ static void describe_next_message(pid_t child, struct user_pt_regs r, uint32_t r
 
 struct guest_thread {
     uint64_t tpidrro;
-    uint32_t port, send_refs;
+    uint32_t port, send_refs, sigmask;
 };
 
 static void set_thread_pointer(struct guest_thread *thread, struct user_pt_regs r) {
@@ -2052,9 +2124,9 @@ static bool run_bounded_sequence(pid_t child, struct image dyld, struct user_pt_
 struct trap_counts {
     unsigned task_self, reply_port, host_self, thread_self, port_dealloc;
     unsigned port_alloc, port_mod, sem_signal, mach_msg;
-    unsigned vm_map, vm_alloc, vm_dealloc, vm_protect, madvise, gettimeofday;
+    unsigned vm_map, vm_alloc, vm_dealloc, vm_protect, mmap_anon, mprotect_anon, madvise, gettimeofday;
     unsigned abs_time, cont_time, timebase, platform_set, platform_get;
-    unsigned getpid, getppid, getuid, geteuid, getgid, getegid;
+    unsigned getpid, getppid, getuid, geteuid, getgid, getegid, sigprocmask;
     unsigned issetugid, thread_selfid, csops, sysctl, sysctl_miss, getentropy;
     unsigned shared_region, reply_ports_issued, excl_runs, linear_blocks, total;
 };
@@ -2259,17 +2331,35 @@ static void log_trap_action(unsigned count, const char *region, uint64_t off, co
 static void print_trap_summary(const struct trap_counts *c) {
     printf("Allow-exec trap summary (dispatched=%u): task_self=%u reply_port=%u host_self=%u "
            "thread_self=%u port_alloc=%u port_mod=%u port_dealloc=%u mach_msg=%u sem=%u "
-           "vm=%u/%u/%u/%u madvise=%u gettimeofday=%u "
+           "vm=%u/%u/%u/%u mmap=%u mprotect=%u madvise=%u gettimeofday=%u "
            "abs_time=%u cont_time=%u timebase=%u platform=%u/%u "
-           "pid=%u/%u uid=%u/%u gid=%u/%u issetugid=%u thread_selfid=%u csops=%u "
+           "pid=%u/%u uid=%u/%u gid=%u/%u sigprocmask=%u issetugid=%u thread_selfid=%u csops=%u "
            "sysctl=%u (miss=%u) getentropy=%u shared_region=%u excl=%u linear=%u\n",
            c->total, c->task_self, c->reply_port, c->host_self, c->thread_self,
            c->port_alloc, c->port_mod, c->port_dealloc, c->mach_msg, c->sem_signal,
-           c->vm_map, c->vm_alloc, c->vm_dealloc, c->vm_protect, c->madvise, c->gettimeofday,
+           c->vm_map, c->vm_alloc, c->vm_dealloc, c->vm_protect, c->mmap_anon,
+           c->mprotect_anon, c->madvise, c->gettimeofday,
            c->abs_time, c->cont_time, c->timebase, c->platform_set, c->platform_get,
            c->getpid, c->getppid, c->getuid, c->geteuid, c->getgid, c->getegid,
-           c->issetugid, c->thread_selfid, c->csops, c->sysctl, c->sysctl_miss,
+           c->sigprocmask, c->issetugid, c->thread_selfid, c->csops, c->sysctl, c->sysctl_miss,
            c->getentropy, c->shared_region, c->excl_runs, c->linear_blocks);
+}
+
+static void print_reg_diff(const char *label, const struct user_pt_regs *exp,
+                           uint64_t exp_pc, const struct user_pt_regs *act,
+                           const struct pending_step_diff *d) {
+    fflush(stdout);
+    fprintf(stderr, "%s: pc=%#" PRIx64 " (want %#" PRIx64 ") "
+            "sp=%#" PRIx64 " (want %#" PRIx64 ") "
+            "pstate=%#" PRIx64 " (want %#" PRIx64 " xor=%#" PRIx64 ")\n",
+            label, (uint64_t)act->pc, exp_pc,
+            (uint64_t)act->sp, (uint64_t)exp->sp,
+            (uint64_t)act->pstate, (uint64_t)exp->pstate, d->pstate_xor);
+    for (unsigned i = 0; i < 31; ++i) {
+        if (d->regs_mask & (UINT32_C(1) << i))
+            fprintf(stderr, "  x%u: %#" PRIx64 " -> %#" PRIx64 "\n",
+                    i, (uint64_t)exp->regs[i], (uint64_t)act->regs[i]);
+    }
 }
 
 static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
@@ -2294,6 +2384,21 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
             if (call.args[0] & 7) fail("unaligned cthread base; no reply was written");
             thread->tpidrro = call.args[0];
             write_regs(child, r);
+            struct user_pt_regs back = read_regs(child);
+            struct pending_step_diff d = {0};
+            check_pending_step_regs(r->pc, r->sp, r->pstate, r->regs,
+                                    back.pc, back.sp, back.pstate, back.regs, &d);
+            if (d.pc_changed || d.sp_changed || d.regs_mask ||
+                (d.pstate_xor & UINT64_C(0xf0000000))) {
+                print_reg_diff("set_cthread_self writeback mismatch", r, r->pc, &back, &d);
+                fail("set_cthread_self writeback mismatch");
+            }
+            if (d.pstate_xor) {
+                printf("set_cthread_self pstate normalized: %#" PRIx64 " -> %#" PRIx64
+                       " (xor=%#" PRIx64 ")\n",
+                       (uint64_t)r->pstate, (uint64_t)back.pstate, d.pstate_xor);
+            }
+            *r = back;
             ++counts->platform_set;
             snprintf(detail, sizeof(detail), "tpidrro=%#" PRIx64, thread->tpidrro);
             log_trap_action(counts->platform_set, region, off, "set_cthread_self", detail);
@@ -2631,16 +2736,49 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         reply_bsd(child, r, 0, 0, 0);
         log_trap_action(counts->getgid, region, off, "getgid", "gid=0");
         return true;
+    case 48: {
+        int how = (int)(uint32_t)call.args[0];
+        uint64_t mask_ptr = call.args[1], omask_ptr = call.args[2];
+        uint32_t new_mask = 0, old_mask = 0;
+        int err = 0;
+        if (mask_ptr && !guest_copyin(child, opts, dyld, mask_ptr, &new_mask, sizeof(new_mask)))
+            err = DARWIN_EFAULT;
+        if (!err)
+            err = guest_sigprocmask_apply(&thread->sigmask, how, mask_ptr != 0,
+                                          new_mask, &old_mask);
+        if (!err && omask_ptr &&
+            !guest_copyout(child, opts, dyld, omask_ptr, &old_mask, sizeof(old_mask)))
+            err = DARWIN_EFAULT;
+        reply_bsd(child, r, err, 0, 0);
+        ++counts->sigprocmask;
+        snprintf(detail, sizeof(detail), "how=%d old=%#x new=%#x err=%d",
+                 how, old_mask, thread->sigmask, err);
+        log_trap_action(counts->sigprocmask, region, off, "sigprocmask", detail);
+        return true;
+    }
     case 73: {
         uint64_t addr = call.args[0], len = call.args[1];
         if (!opts->vm || !opts->vm->base) return false;
         int kr = guest_vm_deallocate(opts->vm, addr, len);
-        int err = kr == DARWIN_KERN_SUCCESS ? 0 : DARWIN_EINVAL;
+        int err = guest_vm_errno_from_kr(kr);
         reply_bsd(child, r, err, 0, 0);
         ++counts->vm_dealloc;
         snprintf(detail, sizeof(detail), "addr=%#" PRIx64 " len=%#" PRIx64 " err=%d",
                  addr, len, err);
         log_trap_action(counts->vm_dealloc, region, off, "munmap", detail);
+        return true;
+    }
+    case 74: {
+        uint64_t addr = call.args[0], len = call.args[1];
+        int prot = (int)(uint32_t)call.args[2];
+        if (!opts->vm || !opts->vm->base) return false;
+        int kr = guest_vm_protect(opts->vm, addr, len, false, prot);
+        int err = guest_vm_errno_from_kr(kr);
+        reply_bsd(child, r, err, 0, 0);
+        ++counts->mprotect_anon;
+        snprintf(detail, sizeof(detail), "addr=%#" PRIx64 " len=%#" PRIx64 " prot=%#x err=%d",
+                 addr, len, prot, err);
+        log_trap_action(counts->mprotect_anon, region, off, "mprotect", detail);
         return true;
     }
     case 75: {
@@ -2655,6 +2793,38 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
             return true;
         }
         return false;
+    }
+    case 197: {
+        uint64_t addr = call.args[0], len = call.args[1];
+        int prot = (int)(uint32_t)call.args[2];
+        uint32_t flags = (uint32_t)call.args[3];
+        int32_t fd = (int32_t)(uint32_t)call.args[4];
+        uint64_t pos = call.args[5];
+        if (!(flags & DARWIN_MAP_ANON) || !(flags & DARWIN_MAP_PRIVATE) ||
+            (flags & DARWIN_MAP_SHARED) || pos != 0)
+            return false;
+        if (!opts->vm || !opts->vm->base) return false;
+        uint32_t vm_flags = (flags & DARWIN_MAP_FIXED) ? DARWIN_VM_FLAGS_FIXED
+                                                       : DARWIN_VM_FLAGS_ANYWHERE;
+        if (fd != -1) {
+            if ((uint32_t)fd & UINT32_C(0x00ffffff)) return false;
+            vm_flags |= (uint32_t)fd & UINT32_C(0xff000000);
+        }
+        int err = 0;
+        if (!len) {
+            err = DARWIN_EINVAL;
+        } else {
+            int kr = guest_vm_map(opts->vm, &addr, len, 0, vm_flags, prot,
+                                  guest_zero_child, &child);
+            err = guest_vm_errno_from_kr(kr);
+        }
+        reply_bsd(child, r, err, err ? 0 : addr, 0);
+        ++counts->mmap_anon;
+        snprintf(detail, sizeof(detail),
+                 "addr=%#" PRIx64 " len=%#" PRIx64 " prot=%#x flags=%#x fd=%d err=%d",
+                 addr, len, prot, flags, fd, err);
+        log_trap_action(counts->mmap_anon, region, off, "mmap", detail);
+        return true;
     }
     case 116: {
         uint64_t tp = call.args[0], tzp = call.args[1];
@@ -2975,10 +3145,13 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
             if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGTRAP &&
                 stop_info(child).si_code == SI_USER) {
                 struct user_pt_regs pending = read_regs(child);
-                // Linux can normalize SSBS (bit 12). Preserve the kernel state.
-                if (pending.pc != previous_pc || ((pending.pstate ^ r.pstate) & ~UINT64_C(0x1000)) ||
-                    pending.sp != r.sp || memcmp(pending.regs, r.regs, sizeof(r.regs)))
+                struct pending_step_diff d = {0};
+                if (!check_pending_step_regs(previous_pc, r.sp, r.pstate, r.regs,
+                                             pending.pc, pending.sp, pending.pstate,
+                                             pending.regs, &d)) {
+                    print_reg_diff("Pending step mismatch", &r, previous_pc, &pending, &d);
                     fail("unexpected register change during pending syscall step");
+                }
                 r = pending;
                 puts("Pending step stop at unchanged PC after SIGSYS");
                 continue;
@@ -3324,6 +3497,7 @@ static void check_filter(void) {
 
 static int probe(struct image dyld, uintptr_t sp, bool trace_reply_port, bool trace_thread_id,
                   bool trace_thread_pointer, const struct trace_options *opts) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     fflush(stdout);
     alarm(opts->system_main ? 360 : opts->diagnostic ? 150 : 20);
     pid_t child = filtered_child();

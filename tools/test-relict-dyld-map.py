@@ -261,6 +261,7 @@ def main():
                 "PASS: exclusive sequence decoder",
                 "PASS: guest Mach VM arena (map/alloc/dealloc/split/protect/zero-on-reuse/caps/EXEC refusal)",
                 "PASS: Mach IPC/MIG server (host_info/stats/version/page_size/clocks/ports/task/sem)",
+                "PASS: pending_step diff checks, sigprocmask rules, and VM errno mapping",
             ):
                 if marker not in perm_result.stdout:
                     raise AssertionError(f"missing {marker!r} in {perm_result.stdout!r}")

@@ -2,13 +2,12 @@
 
 ## 1. Current Milestone (Live `ubuntu-24.04-arm` Evidence)
 
-Verified sealed trace from `.github/workflows/relict-arm64-trace.yml` (`relict-arm64-trace_e227d425.log`):
+Verified sealed trace from `.github/workflows/relict-arm64-trace.yml` (`relict-arm64-trace_c6b85fe3.log`):
 
 1. All 5 `15G77` (`D10AP`, iPhone9,1) artifacts passed `BuildManifest` SHA-384, `CodeDirectory`, and sealed `memfd` checks (`dyld`, `launchd` `LC_MAIN=0x10000e824`, `backboardd`, `SpringBoard`, `dyld_shared_cache_arm64`).
 2. `dyld` completed `csops` (`0x24000001`), `issetugid`, `shared_region_check_np`, `stat64` x4, `mach_absolute_time`, `getpid=2`, `PROC_PIDREGIONPATHINFO2`, `open(/dev/dtracehelper) -> ENOENT`, and `thread_self_trap (port=3)`.
-3. Execution crossed into `dyld_shared_cache` at `pc=0x18002ca8c` (`libSystem_initializer`), ran `task_self_trap (port=1)` and `mach_reply_port (port=4)`.
-4. **Generic exclusive-monitor fix verified live on `ubuntu-24.04-arm`:** `Exclusive exit: cache+0xb17160 -> cache+0xb17170 (insns=4 exits=2 retry)` cleared the lock cleanly and coalesced **22,777 linear blocks** inside `dyld_shared_cache` (`excl=2 linear=22777`).
-5. **Next trap reached & now implemented:** `_kernelrpc_mach_vm_map_trap` (`x16=-15`, `cache+0x95bd30`, `x0=1`, `x1=0xfffdd408a5b8`, `x2=0x8000`, `x3=0`, `x4=0x49000001`, `x5=0x3`).
+3. Execution crossed into `dyld_shared_cache` at `pc=0x18002ca8c` (`libSystem_initializer`), cleared `cache+0xb17160`/`0xb12fec`/`0xb1302c`/`0xb17180` exclusive locks, and verified live: `task_self_trap (port=1)`, `mach_reply_port (port=4,6,7)`, `mach_vm_map (-15, 32 KiB, kr=0)`, `host_self_trap (port=5)`, `mach_msg (host_info HOST_PRIORITY_INFO, rep=72, kr=0)`, `mach_port_deallocate (port=5, kr=0)`, `sysctl (kern.usrstack64, err=0)`, `thread_self_trap (port=3, send_refs=2)`, and `thread_selfid (tid=1)`.
+4. **Failure diagnosed & fixed:** Immediately after `cache+0x97f53c: set_cthread_self tpidrro=0x1b3523c20`, `pending_step` aborted with `unexpected register change during pending syscall step` (with stdout/stderr interleaved mid-line). `set_cthread_self` was the only trap handler omitting `read_regs()` after `write_regs()`. Added verified writeback readback (logging any non-NZCV kernel `pstate` normalization), structured `pending_step` register diff reporting, `stdout` line buffering + flush on errors, and XNU `sigprocmask` (`48`), `mprotect` (`74`), and anonymous `mmap` (`197`) handlers backed by the non-exec guest VM arena.
 
 ## 2. Design Philosophy: Inspired by `tiann/iDroid`, Original to Relict
 
