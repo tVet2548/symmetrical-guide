@@ -250,7 +250,19 @@ def main():
                         raise AssertionError(rejected)
             struct.pack_into("<Q", raw, PAGE, 0)
             cache_path.write_bytes(raw)
-            subprocess.run([permissions, launchd, dylinker, cache_path], check=True, timeout=10)
+            perm_result = subprocess.run([permissions, launchd, dylinker, cache_path],
+                                         capture_output=True, text=True, timeout=10)
+            print(perm_result.stdout, end="")
+            if perm_result.returncode != 0:
+                raise AssertionError(
+                    f"permissions test failed ({perm_result.returncode}): {perm_result.stderr}"
+                )
+            for marker in (
+                "PASS: exclusive sequence decoder",
+                "PASS: guest Mach VM arena (map/alloc/dealloc/split/protect/zero-on-reuse/caps/EXEC refusal)",
+            ):
+                if marker not in perm_result.stdout:
+                    raise AssertionError(f"missing {marker!r} in {perm_result.stdout!r}")
 
 
 if __name__ == "__main__":

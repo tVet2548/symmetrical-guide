@@ -190,6 +190,141 @@ static void check_exclusive_decoder(const struct image *cache) {
     puts("PASS: exclusive sequence decoder (loops, single-attempt, CLREX/DMB/TBNZ, rejections)");
 }
 
+static bool test_local_zero(void *ctx, uintptr_t addr, size_t len) {
+    unsigned *calls = (unsigned *)ctx;
+    ++(*calls);
+    memset((void *)addr, 0, len);
+    return true;
+}
+
+static void check_guest_vm(const struct image *dyld) {
+    // Verify Mach VM trap selector decoding (signed and unsigned 32-bit).
+    uint64_t args[8] = {1, 0, 0x8000, 0, 0x49000001, 3, 0, 0};
+    const int32_t vm_traps[] = {-10, -12, -14, -15};
+    for (size_t i = 0; i < sizeof(vm_traps) / sizeof(vm_traps[0]); ++i) {
+        struct darwin_call c = decode_darwin_call((uint64_t)(int64_t)vm_traps[i], args);
+        if (c.kind != CALL_MACH || c.num != vm_traps[i]) fail("VM Mach trap signed decode");
+        c = decode_darwin_call((uint32_t)vm_traps[i], args);
+        if (c.kind != CALL_MACH || c.num != vm_traps[i]) fail("VM Mach trap unsigned decode");
+    }
+
+    // Reserve a real 2 MiB host rw-p test arena (mirrors the 64 MiB runtime arena).
+    const size_t arena_size = 2u * 1024u * 1024u;
+    void *raw = mmap(NULL, arena_size + DARWIN_PAGE, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) sysfail("reserve test VM arena");
+    uintptr_t aligned = ((uintptr_t)raw + DARWIN_PAGE - 1) & ~(uintptr_t)(DARWIN_PAGE - 1);
+    struct guest_vm_arena vm;
+    guest_vm_init(&vm, aligned, arena_size);
+    struct trace_options opts = {.vm = &vm};
+    unsigned zero_calls = 0;
+
+    // Replay the exact live 15G77 libSystem mach_vm_map(-15) call parameters.
+    uint64_t addr = 0;
+    if (guest_vm_map(&vm, &addr, 0x8000, 0, 0x49000001, DARWIN_VM_PROT_DEFAULT,
+                     test_local_zero, &zero_calls) != DARWIN_KERN_SUCCESS ||
+        addr != vm.base || vm.total_bytes != 0x8000 || vm.count != 1 ||
+        vm.regions[0].tag != 0x49 || zero_calls != 0)
+        fail("live-replay mach_vm_map(-15) failed");
+    if (!guest_range_ok(&opts, dyld, addr, 0x8000, true) ||
+        !guest_range_ok(&opts, dyld, addr, 0x8000, false) ||
+        guest_range_ok(&opts, dyld, addr + 0x8000, 4, false))
+        fail("allocated VM range check mismatch");
+
+    // Non-exec enforcement, zero-size no-op, and bad mask rejection.
+    uint64_t bad = 0x12340000;
+    if (guest_vm_map(&vm, &bad, 0x4000, 0, DARWIN_VM_FLAGS_ANYWHERE,
+                     DARWIN_VM_PROT_READ | DARWIN_VM_PROT_EXECUTE,
+                     test_local_zero, &zero_calls) != DARWIN_KERN_PROTECTION_FAILURE ||
+        guest_vm_map(&vm, &bad, 0, 0, DARWIN_VM_FLAGS_ANYWHERE,
+                     DARWIN_VM_PROT_DEFAULT, test_local_zero, &zero_calls) != DARWIN_KERN_SUCCESS ||
+        bad != 0x12340000 ||
+        guest_vm_map(&vm, &bad, 0x4000, 0x50000, DARWIN_VM_FLAGS_ANYWHERE,
+                     DARWIN_VM_PROT_DEFAULT, test_local_zero, &zero_calls) != DARWIN_KERN_INVALID_ARGUMENT)
+        fail("mach_vm_map validation checks failed");
+
+    // Fixed overlapping, fixed out-of-bounds, and cap exhaustion rejections.
+    uint64_t fixed = vm.base;
+    if (guest_vm_map(&vm, &fixed, 0x4000, 0, DARWIN_VM_FLAGS_FIXED,
+                     DARWIN_VM_PROT_DEFAULT, test_local_zero, &zero_calls) != DARWIN_KERN_NO_SPACE)
+        fail("fixed overlapping mach_vm_map not rejected with KERN_NO_SPACE");
+    fixed = vm.base - DARWIN_PAGE;
+    if (guest_vm_map(&vm, &fixed, 0x4000, 0, DARWIN_VM_FLAGS_FIXED,
+                     DARWIN_VM_PROT_DEFAULT, test_local_zero, &zero_calls) != DARWIN_KERN_INVALID_ADDRESS)
+        fail("fixed out-of-bounds mach_vm_map not rejected with KERN_INVALID_ADDRESS");
+    fixed = 0;
+    if (guest_vm_map(&vm, &fixed, arena_size, 0, DARWIN_VM_FLAGS_ANYWHERE,
+                     DARWIN_VM_PROT_DEFAULT, test_local_zero, &zero_calls) != DARWIN_KERN_NO_SPACE)
+        fail("arena-cap mach_vm_map not rejected with KERN_NO_SPACE");
+
+    // Aligned ANYWHERE allocation (1 MiB mask).
+    uint64_t aligned_alloc = 0;
+    uintptr_t expect_aligned = ((vm.base + 0x8000) + 0xfffffu) & ~(uintptr_t)0xfffffu;
+    if (guest_vm_map(&vm, &aligned_alloc, 0x10000, 0xfffff, DARWIN_VM_FLAGS_ANYWHERE,
+                     DARWIN_VM_PROT_DEFAULT, test_local_zero, &zero_calls) != DARWIN_KERN_SUCCESS ||
+        (aligned_alloc & 0xfffff) != 0 || aligned_alloc != expect_aligned)
+        fail("1 MiB aligned mach_vm_map failed");
+
+    // Dirty bytes and verify zero-on-reuse after mach_vm_deallocate(-12).
+    memset((void *)addr, 0xAA, 0x8000);
+    if (guest_vm_deallocate(&vm, addr, 0x8000) != DARWIN_KERN_SUCCESS ||
+        guest_range_ok(&opts, dyld, addr, 4, false))
+        fail("full mach_vm_deallocate failed");
+    uint64_t reused = 0;
+    if (guest_vm_map(&vm, &reused, 0x4000, 0, DARWIN_VM_FLAGS_ANYWHERE,
+                     DARWIN_VM_PROT_DEFAULT, test_local_zero, &zero_calls) != DARWIN_KERN_SUCCESS ||
+        reused != addr || zero_calls != 1)
+        fail("zero-on-reuse reallocation failed");
+    for (size_t i = 0; i < 0x4000; ++i)
+        if (((const uint8_t *)reused)[i] != 0) fail("reused VM page was not zeroed");
+
+    // Out-of-bounds deallocate rejection.
+    if (guest_vm_deallocate(&vm, vm.end, 0x4000) != DARWIN_KERN_INVALID_ADDRESS)
+        fail("out-of-bounds mach_vm_deallocate not rejected");
+
+    // Middle-split deallocate (libmalloc alignment trim pattern) + left/right trim.
+    if (guest_vm_deallocate(&vm, aligned_alloc + 0x4000, 0x4000) != DARWIN_KERN_SUCCESS ||
+        !guest_range_ok(&opts, dyld, aligned_alloc, 0x4000, true) ||
+        guest_range_ok(&opts, dyld, aligned_alloc + 0x4000, 4, false) ||
+        !guest_range_ok(&opts, dyld, aligned_alloc + 0x8000, 0x8000, true))
+        fail("middle-split mach_vm_deallocate failed");
+    if (guest_vm_deallocate(&vm, aligned_alloc + 0xc000, 0x4000) != DARWIN_KERN_SUCCESS ||
+        guest_range_ok(&opts, dyld, aligned_alloc + 0xc000, 4, false) ||
+        !guest_range_ok(&opts, dyld, aligned_alloc + 0x8000, 0x4000, true))
+        fail("right-trim mach_vm_deallocate failed");
+
+    // mach_vm_protect(-14): RO downgrade, NONE guard, RW upgrade, EXEC refusal, max_prot lock.
+    if (guest_vm_protect(&vm, reused, 0x4000, false, DARWIN_VM_PROT_READ) != DARWIN_KERN_SUCCESS ||
+        !guest_range_ok(&opts, dyld, reused, 0x4000, false) ||
+        guest_range_ok(&opts, dyld, reused, 4, true))
+        fail("mach_vm_protect RO downgrade failed");
+    if (guest_vm_protect(&vm, reused, 0x4000, false, DARWIN_VM_PROT_NONE) != DARWIN_KERN_SUCCESS ||
+        guest_range_ok(&opts, dyld, reused, 4, false))
+        fail("mach_vm_protect NONE guard failed");
+    if (guest_vm_protect(&vm, reused, 0x4000, false, DARWIN_VM_PROT_DEFAULT | DARWIN_VM_PROT_COPY) != DARWIN_KERN_SUCCESS ||
+        !guest_range_ok(&opts, dyld, reused, 0x4000, true))
+        fail("mach_vm_protect RW restore failed");
+    if (guest_vm_protect(&vm, reused, 0x4000, false, DARWIN_VM_PROT_READ | DARWIN_VM_PROT_EXECUTE) != DARWIN_KERN_PROTECTION_FAILURE)
+        fail("mach_vm_protect EXEC not rejected");
+    if (guest_vm_protect(&vm, reused, 0x4000, true, DARWIN_VM_PROT_READ) != DARWIN_KERN_SUCCESS ||
+        guest_vm_protect(&vm, reused, 0x4000, false, DARWIN_VM_PROT_DEFAULT) != DARWIN_KERN_PROTECTION_FAILURE)
+        fail("mach_vm_protect set_maximum ceiling failed");
+    if (guest_vm_protect(&vm, aligned_alloc + 0x4000, 0x4000, false, DARWIN_VM_PROT_READ) != DARWIN_KERN_INVALID_ADDRESS)
+        fail("mach_vm_protect on unmapped hole not rejected");
+
+    // Verify new A10/XNU 4570 sysctl entries.
+    if (!sysctl_by_name("hw.cputype", strlen("hw.cputype")) ||
+        sysctl_by_name("hw.cputype", strlen("hw.cputype"))->int_val != 0x0100000c ||
+        !sysctl_by_name("vm.pagesize", strlen("vm.pagesize")) ||
+        sysctl_by_name("vm.pagesize", strlen("vm.pagesize"))->int_val != DARWIN_PAGE ||
+        !sysctl_by_name("hw.l1dcachesize", strlen("hw.l1dcachesize")) ||
+        sysctl_by_name("hw.l1dcachesize", strlen("hw.l1dcachesize"))->int_val != 65536)
+        fail("new A10 sysctl entries mismatch");
+
+    munmap(raw, arena_size + DARWIN_PAGE);
+    puts("PASS: guest Mach VM arena (map/alloc/dealloc/split/protect/zero-on-reuse/caps/EXEC refusal)");
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) fail("expected launchd, dyld and cache fixture paths");
     page = sysconf(_SC_PAGESIZE);
@@ -236,6 +371,7 @@ int main(int argc, char **argv) {
     check_permissions(exec_cache.segments[2].va, "r--p");
     check_darwin_call_and_sysctl(&dyld, &exec_cache, &exec_launchd);
     check_exclusive_decoder(&exec_cache);
+    check_guest_vm(&dyld);
     // Inspection mode must still strip PROT_EXEC even if allow_exec is passed.
     munmap((void *)exec_launchd.base, exec_launchd.high - exec_launchd.low);
     struct image inspected_exec = map_macho(argv[1], SYSTEM_MAIN, true, true);

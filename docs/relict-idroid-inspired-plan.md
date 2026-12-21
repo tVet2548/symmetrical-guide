@@ -2,15 +2,13 @@
 
 ## 1. Current Milestone (Live `ubuntu-24.04-arm` Evidence)
 
-Verified sealed trace from `.github/workflows/relict-arm64-trace.yml` (`relict-arm64-trace_e0a4ec32.log`):
+Verified sealed trace from `.github/workflows/relict-arm64-trace.yml` (`relict-arm64-trace_e227d425.log`):
 
 1. All 5 `15G77` (`D10AP`, iPhone9,1) artifacts passed `BuildManifest` SHA-384, `CodeDirectory`, and sealed `memfd` checks (`dyld`, `launchd` `LC_MAIN=0x10000e824`, `backboardd`, `SpringBoard`, `dyld_shared_cache_arm64`).
 2. `dyld` completed `csops` (`0x24000001`), `issetugid`, `shared_region_check_np`, `stat64` x4, `mach_absolute_time`, `getpid=2`, `PROC_PIDREGIONPATHINFO2`, `open(/dev/dtracehelper) -> ENOENT`, and `thread_self_trap (port=3)`.
-3. Execution crossed into `dyld_shared_cache` at `pc=0x18002ca8c` (`libSystem_initializer`).
-4. The generalized `allow_exec` dispatcher executed successfully inside `dyld_shared_cache`:
-   - `cache+0x95bdcc: task_self_trap port=1`
-   - `cache+0x95bdb4: mach_reply_port port=4`
-5. **Active blocker resolved in source (pending ARM64 re-run):** `PTRACE_SINGLESTEP` cleared the AArch64 exclusive monitor between `LDXR`/`LDAXR` and `STXR`/`STLXR` at `cache+0xb17160` (`x0=0x1b3523150`, writable `__DATA` lock/atomic word), exhausting the `1572864`-step budget (`excl=0`, `linear=0` because prior coalescing only ran `if (in_dyld)`).
+3. Execution crossed into `dyld_shared_cache` at `pc=0x18002ca8c` (`libSystem_initializer`), ran `task_self_trap (port=1)` and `mach_reply_port (port=4)`.
+4. **Generic exclusive-monitor fix verified live on `ubuntu-24.04-arm`:** `Exclusive exit: cache+0xb17160 -> cache+0xb17170 (insns=4 exits=2 retry)` cleared the lock cleanly and coalesced **22,777 linear blocks** inside `dyld_shared_cache` (`excl=2 linear=22777`).
+5. **Next trap reached & now implemented:** `_kernelrpc_mach_vm_map_trap` (`x16=-15`, `cache+0x95bd30`, `x0=1`, `x1=0xfffdd408a5b8`, `x2=0x8000`, `x3=0`, `x4=0x49000001`, `x5=0x3`).
 
 ## 2. Design Philosophy: Inspired by `tiann/iDroid`, Original to Relict
 
@@ -73,6 +71,6 @@ Implement handlers strictly on demand from real `ubuntu-24.04-arm` trace stops (
 
 ## 4. Immediate Next Verification Step
 Push these changes and trigger **Relict ARM64 Launchd Trace** (`workflow_dispatch`) on `ubuntu-24.04-arm`. Inspect:
-1. Whether `Exclusive exit: cache+0xb17160 -> ...` fires and advances past `cache+0xb17160`.
-2. The `Allow-exec trap summary (... excl=... linear=...)`.
-3. The next unhandled Mach trap / BSD syscall inside `libSystem_initializer` (or `Stall instructions at ...` if another loop type appears).
+1. `Guest VM arena: ... (64 MiB rw-p, non-executable)` and `mach_vm_map` (`-15`, `tag=0x49`) returning `kr=0`.
+2. `Allow-exec trap summary (... vm=map/alloc/dealloc/protect madvise=... gettimeofday=... excl=... linear=...)`.
+3. Whether `libSystem_initializer` reaches `launchd`'s `LC_MAIN` (`0x10000e824`) or surfaces the next Mach IPC / BSD syscall (`mach_msg_trap` `-31`, `ulock_wait` `515`, etc.).

@@ -115,11 +115,17 @@ static void map_darwin_commpage(void) {
         sysfail("initialize Darwin commpage");
     const uint16_t version = 3;
     const uint32_t spin_count = 1;
+    const uint64_t mem_size = UINT64_C(2) * 1024 * 1024 * 1024;
     memcpy(p + 0x01e, &version, sizeof(version));
-    p[0x025] = 14;  // ARM64 user page shift
+    p[0x022] = 1;   // _COMM_PAGE_NCPUS
+    p[0x025] = 14;  // _COMM_PAGE_USER_PAGE_SHIFT_64
     memcpy(p + 0x02c, &spin_count, sizeof(spin_count));
-    p[0x037] = 14;  // D10AP kernel page shift
-    // Leave runtime features and clocks unadvertised in this startup probe.
+    p[0x034] = 1;   // _COMM_PAGE_ACTIVE_CPUS
+    p[0x035] = 1;   // _COMM_PAGE_PHYSICAL_CPUS
+    p[0x036] = 1;   // _COMM_PAGE_LOGICAL_CPUS
+    p[0x037] = 14;  // _COMM_PAGE_KERNEL_PAGE_SHIFT
+    memcpy(p + 0x038, &mem_size, sizeof(mem_size)); // _COMM_PAGE_MEMORY_SIZE
+    // Leave clock/feature fields unadvertised so time traps go through XNU trap -3.
     if (mprotect(p, DARWIN_PAGE, PROT_READ) < 0)
         sysfail("protect Darwin commpage");
     printf("Commpage: %#" PRIx64 " read-only, version %u, ARM64/kernel page shift %u/%u\n",
@@ -359,12 +365,15 @@ static const struct system_target targets[] = {
     {"springboard", "/System/Library/CoreServices/SpringBoard.app/SpringBoard", "SpringBoard", 4, true},
 };
 
+struct guest_vm_arena;
+
 struct trace_options {
     const struct cache_record *records;
     bool denial, credentials, region, diagnostic, allow_exec;
     uintptr_t stack_low, stack_high;
     uint64_t cache_base, cache_end;
     const struct image *cache, *system_main;
+    struct guest_vm_arena *vm;
     const struct system_target *target;
 };
 
@@ -417,6 +426,23 @@ enum {
     DARWIN_EINVAL = 22,
     DARWIN_KERN_SUCCESS = 0,
     DARWIN_KERN_INVALID_ADDRESS = 1,
+    DARWIN_KERN_PROTECTION_FAILURE = 2,
+    DARWIN_KERN_NO_SPACE = 3,
+    DARWIN_KERN_INVALID_ARGUMENT = 4,
+    DARWIN_KERN_FAILURE = 5,
+    DARWIN_KERN_INVALID_TASK = 16,
+    DARWIN_VM_PROT_NONE = 0,
+    DARWIN_VM_PROT_READ = 1,
+    DARWIN_VM_PROT_WRITE = 2,
+    DARWIN_VM_PROT_EXECUTE = 4,
+    DARWIN_VM_PROT_DEFAULT = 3,
+    DARWIN_VM_PROT_ALL = 7,
+    DARWIN_VM_PROT_COPY = 0x10,
+    DARWIN_VM_FLAGS_FIXED = 0x0,
+    DARWIN_VM_FLAGS_ANYWHERE = 0x1,
+    DARWIN_VM_FLAGS_OVERWRITE = 0x4000,
+    GUEST_VM_ARENA_SIZE = 64 * 1024 * 1024,
+    GUEST_VM_MAX_REGIONS = 256,
     DARWIN_MAX_BOOTSTRAP_REPLY_PORTS = 256,
     SYSCTL_SYNTHETIC_BASE = 0x1000,
     SYSCTL_CTL_MAXNAME = 12,
@@ -427,6 +453,296 @@ enum {
 };
 
 #if defined(__aarch64__) || defined(RELICT_PROBE_TEST_HELPERS)
+struct guest_vm_region {
+    uintptr_t start;
+    size_t size;
+    int cur_prot;
+    int max_prot;
+    uint8_t tag;
+};
+
+struct guest_vm_arena {
+    uintptr_t base;
+    uintptr_t end;
+    uintptr_t high_water;
+    size_t total_bytes;
+    unsigned count;
+    struct guest_vm_region regions[GUEST_VM_MAX_REGIONS];
+};
+
+typedef bool (*guest_vm_zero_fn)(void *ctx, uintptr_t addr, size_t len);
+
+static void guest_vm_init(struct guest_vm_arena *vm, uintptr_t base, size_t size) {
+    memset(vm, 0, sizeof(*vm));
+    vm->base = base;
+    vm->end = base + size;
+    vm->high_water = base;
+}
+
+static bool guest_vm_range_ok(const struct guest_vm_arena *vm, uint64_t addr,
+                              size_t len, bool write) {
+    if (!vm || !vm->base || !len || addr < vm->base || addr > vm->end || len > vm->end - addr)
+        return false;
+    int need = write ? DARWIN_VM_PROT_WRITE : DARWIN_VM_PROT_READ;
+    uintptr_t cur = (uintptr_t)addr;
+    uintptr_t end = cur + len;
+    for (unsigned i = 0; i < vm->count && cur < end; ++i) {
+        const struct guest_vm_region *reg = &vm->regions[i];
+        uintptr_t r_end = reg->start + reg->size;
+        if (r_end <= cur) continue;
+        if (reg->start > cur || (reg->cur_prot & need) != need) return false;
+        cur = r_end < end ? r_end : end;
+    }
+    return cur == end;
+}
+
+static bool guest_vm_align_up(uintptr_t val, uint64_t mask, uintptr_t *out) {
+    uint64_t eff = mask | (uint64_t)(DARWIN_PAGE - 1);
+    if (eff == UINT64_MAX || (eff & (eff + 1)) != 0) return false;
+    if (val > UINTPTR_MAX - eff) return false;
+    *out = (uintptr_t)((val + eff) & ~eff);
+    return true;
+}
+
+static bool guest_vm_find_gap(const struct guest_vm_arena *vm, uintptr_t min_start,
+                              size_t size, uint64_t mask, uintptr_t *out) {
+    uintptr_t cursor = min_start < vm->base ? vm->base : min_start;
+    if (!guest_vm_align_up(cursor, mask, &cursor)) return false;
+    for (unsigned i = 0; i <= vm->count; ++i) {
+        uintptr_t limit = (i < vm->count) ? vm->regions[i].start : vm->end;
+        if (cursor < limit && size <= limit - cursor) {
+            *out = cursor;
+            return true;
+        }
+        if (i < vm->count) {
+            uintptr_t r_end = vm->regions[i].start + vm->regions[i].size;
+            if (r_end > cursor) {
+                if (!guest_vm_align_up(r_end, mask, &cursor)) return false;
+            }
+        }
+    }
+    return false;
+}
+
+static bool guest_vm_round_range(uint64_t addr, uint64_t req_size,
+                                 uintptr_t *out_start, uintptr_t *out_end) {
+    uint64_t page_mask = (uint64_t)(DARWIN_PAGE - 1);
+    uintptr_t start = (uintptr_t)(addr & ~page_mask);
+    if (addr > UINT64_MAX - req_size) return false;
+    uint64_t raw_end = addr + req_size;
+    if (raw_end > UINT64_MAX - page_mask) return false;
+    uint64_t end = (raw_end + page_mask) & ~page_mask;
+    if (end > UINTPTR_MAX || end < start) return false;
+    *out_start = start;
+    *out_end = (uintptr_t)end;
+    return true;
+}
+
+static int guest_vm_map(struct guest_vm_arena *vm, uint64_t *in_out_addr,
+                        uint64_t req_size, uint64_t mask, uint32_t flags,
+                        int cur_prot, guest_vm_zero_fn zero_fn, void *zero_ctx) {
+    if (!vm || !vm->base || !in_out_addr) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (cur_prot & ~DARWIN_VM_PROT_ALL) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (cur_prot & DARWIN_VM_PROT_EXECUTE) return DARWIN_KERN_PROTECTION_FAILURE;
+    if (!req_size) return DARWIN_KERN_SUCCESS;
+    uint64_t page_mask = (uint64_t)(DARWIN_PAGE - 1);
+    if (req_size > UINT64_MAX - page_mask) return DARWIN_KERN_NO_SPACE;
+    uint64_t sz64 = (req_size + page_mask) & ~page_mask;
+    size_t arena_cap = vm->end - vm->base;
+    if (!sz64 || sz64 > arena_cap || sz64 > arena_cap - vm->total_bytes)
+        return DARWIN_KERN_NO_SPACE;
+    if (vm->count >= GUEST_VM_MAX_REGIONS) return DARWIN_KERN_NO_SPACE;
+    uint64_t eff_mask = mask | page_mask;
+    if (eff_mask == UINT64_MAX || (eff_mask & (eff_mask + 1)) != 0)
+        return DARWIN_KERN_INVALID_ARGUMENT;
+    size_t size = (size_t)sz64;
+    uintptr_t start = 0;
+
+    if (flags & DARWIN_VM_FLAGS_ANYWHERE) {
+        uintptr_t hint = (*in_out_addr >= vm->base && *in_out_addr < vm->end)
+                             ? (uintptr_t)*in_out_addr : vm->base;
+        if (!guest_vm_find_gap(vm, hint, size, mask, &start) &&
+            (hint == vm->base || !guest_vm_find_gap(vm, vm->base, size, mask, &start)))
+            return DARWIN_KERN_NO_SPACE;
+    } else {
+        start = (uintptr_t)(*in_out_addr & ~page_mask);
+        if (start < vm->base || start > vm->end || size > vm->end - start)
+            return DARWIN_KERN_INVALID_ADDRESS;
+        uintptr_t end = start + size;
+        for (unsigned i = 0; i < vm->count; ++i) {
+            uintptr_t r_start = vm->regions[i].start;
+            uintptr_t r_end = r_start + vm->regions[i].size;
+            if (start < r_end && r_start < end) return DARWIN_KERN_NO_SPACE;
+        }
+    }
+
+    if (start < vm->high_water) {
+        uintptr_t dirty_end = start + size < vm->high_water ? start + size : vm->high_water;
+        if (zero_fn && !zero_fn(zero_ctx, start, dirty_end - start))
+            return DARWIN_KERN_FAILURE;
+    }
+
+    unsigned pos = 0;
+    while (pos < vm->count && vm->regions[pos].start < start) ++pos;
+    if (pos < vm->count)
+        memmove(&vm->regions[pos + 1], &vm->regions[pos],
+                (vm->count - pos) * sizeof(vm->regions[0]));
+    vm->regions[pos] = (struct guest_vm_region){
+        .start = start,
+        .size = size,
+        .cur_prot = cur_prot,
+        .max_prot = DARWIN_VM_PROT_DEFAULT,
+        .tag = (uint8_t)(flags >> 24),
+    };
+    ++vm->count;
+    vm->total_bytes += size;
+    if (start + size > vm->high_water) vm->high_water = start + size;
+    *in_out_addr = start;
+    return DARWIN_KERN_SUCCESS;
+}
+
+static int guest_vm_deallocate(struct guest_vm_arena *vm, uint64_t addr, uint64_t req_size) {
+    if (!vm || !vm->base) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (!req_size) return DARWIN_KERN_SUCCESS;
+    uintptr_t start = 0, end = 0;
+    if (!guest_vm_round_range(addr, req_size, &start, &end))
+        return DARWIN_KERN_INVALID_ADDRESS;
+    if (start < vm->base || end > vm->end) return DARWIN_KERN_INVALID_ADDRESS;
+
+    for (unsigned i = 0; i < vm->count;) {
+        struct guest_vm_region *reg = &vm->regions[i];
+        uintptr_t r_start = reg->start;
+        uintptr_t r_end = r_start + reg->size;
+        if (r_end <= start) { ++i; continue; }
+        if (r_start >= end) break;
+        if (start <= r_start && end >= r_end) {
+            vm->total_bytes -= reg->size;
+            if (i + 1 < vm->count)
+                memmove(&vm->regions[i], &vm->regions[i + 1],
+                        (vm->count - i - 1) * sizeof(vm->regions[0]));
+            --vm->count;
+            continue;
+        }
+        if (start <= r_start && end < r_end) {
+            vm->total_bytes -= (end - r_start);
+            reg->start = end;
+            reg->size = r_end - end;
+            break;
+        }
+        if (start > r_start && end >= r_end) {
+            vm->total_bytes -= (r_end - start);
+            reg->size = start - r_start;
+            ++i;
+            continue;
+        }
+        // Middle split: [r_start, start) and [end, r_end).
+        if (vm->count >= GUEST_VM_MAX_REGIONS) return DARWIN_KERN_NO_SPACE;
+        struct guest_vm_region tail = *reg;
+        tail.start = end;
+        tail.size = r_end - end;
+        reg->size = start - r_start;
+        if (i + 1 < vm->count)
+            memmove(&vm->regions[i + 2], &vm->regions[i + 1],
+                    (vm->count - i - 1) * sizeof(vm->regions[0]));
+        vm->regions[i + 1] = tail;
+        ++vm->count;
+        vm->total_bytes -= (end - start);
+        break;
+    }
+    return DARWIN_KERN_SUCCESS;
+}
+
+static int guest_vm_protect(struct guest_vm_arena *vm, uint64_t addr, uint64_t req_size,
+                            bool set_maximum, int new_prot) {
+    if (!vm || !vm->base) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (!req_size) return DARWIN_KERN_SUCCESS;
+    int eff_prot = new_prot & ~DARWIN_VM_PROT_COPY;
+    if (eff_prot & ~DARWIN_VM_PROT_ALL) return DARWIN_KERN_INVALID_ARGUMENT;
+    if (eff_prot & DARWIN_VM_PROT_EXECUTE) return DARWIN_KERN_PROTECTION_FAILURE;
+    uintptr_t start = 0, end = 0;
+    if (!guest_vm_round_range(addr, req_size, &start, &end))
+        return DARWIN_KERN_INVALID_ADDRESS;
+    if (start < vm->base || end > vm->end) return DARWIN_KERN_INVALID_ADDRESS;
+
+    // Validate full coverage and protection ceiling before mutating regions.
+    uintptr_t cur = start;
+    unsigned extra = 0;
+    for (unsigned i = 0; i < vm->count && cur < end; ++i) {
+        const struct guest_vm_region *reg = &vm->regions[i];
+        uintptr_t r_start = reg->start;
+        uintptr_t r_end = r_start + reg->size;
+        if (r_end <= cur) continue;
+        if (r_start > cur) return DARWIN_KERN_INVALID_ADDRESS;
+        if (!set_maximum && (eff_prot & ~reg->max_prot))
+            return DARWIN_KERN_PROTECTION_FAILURE;
+        if (start > r_start && end < r_end) extra += 2;
+        else if (start > r_start || end < r_end) extra += 1;
+        cur = r_end < end ? r_end : end;
+    }
+    if (cur != end) return DARWIN_KERN_INVALID_ADDRESS;
+    if (vm->count + extra > GUEST_VM_MAX_REGIONS) return DARWIN_KERN_NO_SPACE;
+
+    for (unsigned i = 0; i < vm->count; ++i) {
+        struct guest_vm_region *reg = &vm->regions[i];
+        uintptr_t r_start = reg->start;
+        uintptr_t r_end = r_start + reg->size;
+        if (r_end <= start) continue;
+        if (r_start >= end) break;
+        if (start <= r_start && end >= r_end) {
+            if (set_maximum) {
+                reg->max_prot = eff_prot;
+                reg->cur_prot &= eff_prot;
+            } else {
+                reg->cur_prot = eff_prot;
+            }
+            continue;
+        }
+        if (start <= r_start && end < r_end) {
+            struct guest_vm_region tail = *reg;
+            tail.start = end;
+            tail.size = r_end - end;
+            reg->size = end - r_start;
+            if (set_maximum) { reg->max_prot = eff_prot; reg->cur_prot &= eff_prot; }
+            else reg->cur_prot = eff_prot;
+            memmove(&vm->regions[i + 2], &vm->regions[i + 1],
+                    (vm->count - i - 1) * sizeof(vm->regions[0]));
+            vm->regions[i + 1] = tail;
+            ++vm->count;
+            break;
+        }
+        if (start > r_start && end >= r_end) {
+            struct guest_vm_region mid = *reg;
+            mid.start = start;
+            mid.size = r_end - start;
+            if (set_maximum) { mid.max_prot = eff_prot; mid.cur_prot &= eff_prot; }
+            else mid.cur_prot = eff_prot;
+            reg->size = start - r_start;
+            memmove(&vm->regions[i + 2], &vm->regions[i + 1],
+                    (vm->count - i - 1) * sizeof(vm->regions[0]));
+            vm->regions[i + 1] = mid;
+            ++vm->count;
+            ++i;
+            continue;
+        }
+        // Middle split into 3 regions: [r_start, start), [start, end), [end, r_end).
+        struct guest_vm_region mid = *reg, tail = *reg;
+        mid.start = start;
+        mid.size = end - start;
+        if (set_maximum) { mid.max_prot = eff_prot; mid.cur_prot &= eff_prot; }
+        else mid.cur_prot = eff_prot;
+        tail.start = end;
+        tail.size = r_end - end;
+        reg->size = start - r_start;
+        memmove(&vm->regions[i + 3], &vm->regions[i + 1],
+                (vm->count - i - 1) * sizeof(vm->regions[0]));
+        vm->regions[i + 1] = mid;
+        vm->regions[i + 2] = tail;
+        vm->count += 2;
+        break;
+    }
+    return DARWIN_KERN_SUCCESS;
+}
+
 static bool image_range_ok(const struct image *im, uint64_t addr, size_t len, bool write) {
     if (!im || !len) return false;
     for (size_t i = 0; i < im->count; ++i) {
@@ -447,6 +763,7 @@ static bool guest_range_ok(const struct trace_options *opts, const struct image 
     if (image_range_ok(dyld, addr, len, write)) return true;
     if (image_range_ok(opts->cache, addr, len, write)) return true;
     if (image_range_ok(opts->system_main, addr, len, write)) return true;
+    if (guest_vm_range_ok(opts->vm, addr, len, write)) return true;
     return false;
 }
 
@@ -511,6 +828,20 @@ static const struct sysctl_entry sysctl_entries[] = {
     {"hw.optional.arm64", 0, 0, SYSCTL_I32, NULL, 1},
     {"hw.optional.armv8_crc32", 0, 0, SYSCTL_I32, NULL, 1},
     {"hw.optional.armv8_1_atomics", 0, 0, SYSCTL_I32, NULL, 0},
+    {"hw.cputype", 0, 0, SYSCTL_I32, NULL, 0x0100000c},
+    {"hw.cpusubtype", 0, 0, SYSCTL_I32, NULL, 0},
+    {"hw.cpu64bit_capable", 0, 0, SYSCTL_I32, NULL, 1},
+    {"hw.vectorunit", 0, 0, SYSCTL_I32, NULL, 1},
+    {"hw.l1icachesize", 0, 0, SYSCTL_I64, NULL, 65536},
+    {"hw.l1dcachesize", 0, 0, SYSCTL_I64, NULL, 65536},
+    {"hw.l2cachesize", 0, 0, SYSCTL_I64, NULL, 3145728},
+    {"hw.memsize_usable", 0, 0, SYSCTL_I64, NULL, INT64_C(2) * 1024 * 1024 * 1024},
+    {"vm.pagesize", 0, 0, SYSCTL_I32, NULL, DARWIN_PAGE},
+    {"kern.safeboot", 0, 0, SYSCTL_I32, NULL, 0},
+    {"kern.singleuser", 0, 0, SYSCTL_I32, NULL, 0},
+    {"kern.ngroups", 0, 0, SYSCTL_I32, NULL, 16},
+    {"kern.saved_ids", 0, 0, SYSCTL_I32, NULL, 1},
+    {"kern.posix1version", 0, 0, SYSCTL_I32, NULL, 200112},
 };
 
 static const struct sysctl_entry *sysctl_by_name(const char *name, size_t len) {
@@ -1199,11 +1530,41 @@ static bool run_bounded_sequence(pid_t child, struct image dyld, struct user_pt_
 
 struct trap_counts {
     unsigned task_self, reply_port, host_self, thread_self, port_dealloc;
+    unsigned vm_map, vm_alloc, vm_dealloc, vm_protect, madvise, gettimeofday;
     unsigned abs_time, cont_time, timebase, platform_set, platform_get;
     unsigned getpid, getppid, getuid, geteuid, getgid, getegid;
     unsigned issetugid, thread_selfid, csops, sysctl, sysctl_miss, getentropy;
     unsigned shared_region, reply_ports_issued, excl_runs, linear_blocks, total;
 };
+
+static bool guest_zero_child(void *ctx, uintptr_t addr, size_t len) {
+    pid_t child = *(const pid_t *)ctx;
+    static const uint8_t zeros[65536] = {0};
+    while (len) {
+        size_t chunk = len < sizeof(zeros) ? len : sizeof(zeros);
+        struct iovec local = {(void *)zeros, chunk};
+        struct iovec remote = {(void *)addr, chunk};
+        if (process_vm_writev(child, &local, 1, &remote, 1, 0) != (ssize_t)chunk)
+            return false;
+        addr += chunk;
+        len -= chunk;
+    }
+    return true;
+}
+
+static void reserve_guest_vm_arena(struct guest_vm_arena *vm) {
+    size_t span = (size_t)GUEST_VM_ARENA_SIZE;
+    void *raw = mmap(NULL, span + DARWIN_PAGE, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) sysfail("reserve guest VM arena");
+    uintptr_t aligned = ((uintptr_t)raw + DARWIN_PAGE - 1) & ~(uintptr_t)(DARWIN_PAGE - 1);
+    size_t prefix = aligned - (uintptr_t)raw;
+    if (prefix) munmap(raw, prefix);
+    if (DARWIN_PAGE - prefix) munmap((void *)(aligned + span), DARWIN_PAGE - prefix);
+    guest_vm_init(vm, aligned, span);
+    printf("Guest VM arena: %#" PRIxPTR "-%#" PRIxPTR " (%u MiB rw-p, non-executable)\n",
+           vm->base, vm->end, (unsigned)(span / (1024u * 1024u)));
+}
 
 static bool run_exclusive_sequence(pid_t child, const struct image *image,
                                    const char *region, uintptr_t region_base,
@@ -1354,10 +1715,12 @@ static void log_trap_action(unsigned count, const char *region, uint64_t off, co
 
 static void print_trap_summary(const struct trap_counts *c) {
     printf("Allow-exec trap summary (dispatched=%u): task_self=%u reply_port=%u host_self=%u "
-           "thread_self=%u port_dealloc=%u abs_time=%u cont_time=%u timebase=%u platform=%u/%u "
+           "thread_self=%u port_dealloc=%u vm=%u/%u/%u/%u madvise=%u gettimeofday=%u "
+           "abs_time=%u cont_time=%u timebase=%u platform=%u/%u "
            "pid=%u/%u uid=%u/%u gid=%u/%u issetugid=%u thread_selfid=%u csops=%u "
            "sysctl=%u (miss=%u) getentropy=%u shared_region=%u excl=%u linear=%u\n",
            c->total, c->task_self, c->reply_port, c->host_self, c->thread_self, c->port_dealloc,
+           c->vm_map, c->vm_alloc, c->vm_dealloc, c->vm_protect, c->madvise, c->gettimeofday,
            c->abs_time, c->cont_time, c->timebase, c->platform_set, c->platform_get,
            c->getpid, c->getppid, c->getuid, c->geteuid, c->getgid, c->getegid,
            c->issetugid, c->thread_selfid, c->csops, c->sysctl, c->sysctl_miss,
@@ -1420,6 +1783,73 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
             ++counts->cont_time;
             snprintf(detail, sizeof(detail), "ticks=%" PRIu64 " hz=%u", ticks, D10AP_TIMEBASE_HZ);
             log_trap_action(counts->cont_time, region, off, "mach_continuous_time", detail);
+            return true;
+        }
+        case -10:
+        case -15: {
+            bool is_map = call.num == -15;
+            uint32_t target = (uint32_t)call.args[0];
+            uint64_t addr_ptr = call.args[1];
+            uint64_t req_size = call.args[2];
+            uint64_t mask = is_map ? call.args[3] : 0;
+            uint32_t flags = (uint32_t)(is_map ? call.args[4] : call.args[3]);
+            int cur_prot = is_map ? (int)call.args[5] : DARWIN_VM_PROT_DEFAULT;
+            int kr = DARWIN_KERN_INVALID_TASK;
+            uint64_t addr = 0;
+            if (target == TASK_PORT) {
+                if (!opts->vm || !opts->vm->base) {
+                    kr = DARWIN_KERN_NO_SPACE;
+                } else if (!guest_range_ok(opts, dyld, addr_ptr, sizeof(addr), true) ||
+                           !guest_copyin(child, opts, dyld, addr_ptr, &addr, sizeof(addr))) {
+                    kr = DARWIN_KERN_INVALID_ADDRESS;
+                } else {
+                    kr = guest_vm_map(opts->vm, &addr, req_size, mask, flags, cur_prot,
+                                      guest_zero_child, &child);
+                    if (kr == DARWIN_KERN_SUCCESS && req_size &&
+                        !guest_copyout(child, opts, dyld, addr_ptr, &addr, sizeof(addr)))
+                        fail("mach_vm address copyout mismatch");
+                }
+            }
+            reply_mach(child, r, (uint64_t)(unsigned)kr);
+            unsigned *ctr = is_map ? &counts->vm_map : &counts->vm_alloc;
+            ++(*ctr);
+            snprintf(detail, sizeof(detail),
+                     "addr=%#" PRIx64 " size=%#" PRIx64 " mask=%#" PRIx64
+                     " flags=%#x tag=%#x prot=%#x kr=%d used=%zu/%u",
+                     addr, req_size, mask, flags, (unsigned)(flags >> 24),
+                     cur_prot, kr, opts->vm ? opts->vm->total_bytes : 0,
+                     (unsigned)GUEST_VM_ARENA_SIZE);
+            log_trap_action(*ctr, region, off,
+                            is_map ? "mach_vm_map" : "mach_vm_allocate", detail);
+            return true;
+        }
+        case -12: {
+            uint32_t target = (uint32_t)call.args[0];
+            uint64_t addr = call.args[1];
+            uint64_t req_size = call.args[2];
+            int kr = (target != TASK_PORT) ? DARWIN_KERN_INVALID_TASK :
+                     guest_vm_deallocate(opts->vm, addr, req_size);
+            reply_mach(child, r, (uint64_t)(unsigned)kr);
+            ++counts->vm_dealloc;
+            snprintf(detail, sizeof(detail), "addr=%#" PRIx64 " size=%#" PRIx64 " kr=%d used=%zu",
+                     addr, req_size, kr, opts->vm ? opts->vm->total_bytes : 0);
+            log_trap_action(counts->vm_dealloc, region, off, "mach_vm_deallocate", detail);
+            return true;
+        }
+        case -14: {
+            uint32_t target = (uint32_t)call.args[0];
+            uint64_t addr = call.args[1];
+            uint64_t req_size = call.args[2];
+            bool set_max = call.args[3] != 0;
+            int new_prot = (int)call.args[4];
+            int kr = (target != TASK_PORT) ? DARWIN_KERN_INVALID_TASK :
+                     guest_vm_protect(opts->vm, addr, req_size, set_max, new_prot);
+            reply_mach(child, r, (uint64_t)(unsigned)kr);
+            ++counts->vm_protect;
+            snprintf(detail, sizeof(detail),
+                     "addr=%#" PRIx64 " size=%#" PRIx64 " set_max=%u prot=%#x kr=%d",
+                     addr, req_size, (unsigned)set_max, new_prot, kr);
+            log_trap_action(counts->vm_protect, region, off, "mach_vm_protect", detail);
             return true;
         }
         case -18: {
@@ -1527,6 +1957,53 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         reply_bsd(child, r, 0, 0, 0);
         log_trap_action(counts->getgid, region, off, "getgid", "gid=0");
         return true;
+    case 73: {
+        uint64_t addr = call.args[0], len = call.args[1];
+        if (!opts->vm || !opts->vm->base) return false;
+        int kr = guest_vm_deallocate(opts->vm, addr, len);
+        int err = kr == DARWIN_KERN_SUCCESS ? 0 : DARWIN_EINVAL;
+        reply_bsd(child, r, err, 0, 0);
+        ++counts->vm_dealloc;
+        snprintf(detail, sizeof(detail), "addr=%#" PRIx64 " len=%#" PRIx64 " err=%d",
+                 addr, len, err);
+        log_trap_action(counts->vm_dealloc, region, off, "munmap", detail);
+        return true;
+    }
+    case 75: {
+        uint64_t addr = call.args[0], len = call.args[1];
+        uint32_t advice = (uint32_t)call.args[2];
+        if (advice <= 9 && opts->vm && guest_vm_range_ok(opts->vm, addr, (size_t)len, false)) {
+            reply_bsd(child, r, 0, 0, 0);
+            ++counts->madvise;
+            snprintf(detail, sizeof(detail), "addr=%#" PRIx64 " len=%#" PRIx64 " advice=%u",
+                     addr, len, advice);
+            log_trap_action(counts->madvise, region, off, "madvise", detail);
+            return true;
+        }
+        return false;
+    }
+    case 116: {
+        uint64_t tp = call.args[0], tzp = call.args[1];
+        struct timespec now;
+        int err = clock_gettime(CLOCK_REALTIME, &now) ? DARWIN_EIO : 0;
+        if (!err && tp) {
+            struct { int64_t sec; int32_t usec; int32_t pad; } tv = {
+                .sec = (int64_t)now.tv_sec,
+                .usec = (int32_t)(now.tv_nsec / 1000),
+                .pad = 0,
+            };
+            if (!guest_copyout(child, opts, dyld, tp, &tv, sizeof(tv))) err = DARWIN_EFAULT;
+        }
+        if (!err && tzp) {
+            int32_t tz[2] = {0, 0};
+            if (!guest_copyout(child, opts, dyld, tzp, tz, sizeof(tz))) err = DARWIN_EFAULT;
+        }
+        reply_bsd(child, r, err, 0, 0);
+        ++counts->gettimeofday;
+        snprintf(detail, sizeof(detail), "err=%d", err);
+        log_trap_action(counts->gettimeofday, region, off, "gettimeofday", detail);
+        return true;
+    }
     case 169: {
         int32_t pid = (int32_t)call.args[0];
         uint32_t ops = (uint32_t)call.args[1];
@@ -2340,6 +2817,13 @@ int main(int argc, char **argv) {
                    !(cache.segments[0].prot & PROT_READ)))
         fail("cache header is not the first readable mapping");
     uintptr_t sp = build_stack(main.header, system_path ? system_path : "/relict/entry-probe", &opts);
+#ifdef __aarch64__
+    struct guest_vm_arena vm_arena = {0};
+    if (allow_exec) {
+        reserve_guest_vm_arena(&vm_arena);
+        opts.vm = &vm_arena;
+    }
+#endif
     printf("Mapped: dyld=%zu main=%zu cache=%zu (%s) entry=%#" PRIx64 " stack=%#" PRIxPTR "\n",
            dyld.count, main.count, cache.count,
            allow_exec ? "sealed-exec" : "inactive", dyld.entry, sp);
