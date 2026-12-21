@@ -2695,11 +2695,13 @@ static bool decode_exclusive_sequence_ex(const uint32_t *insns, size_t avail,
     return true;
 }
 
+#ifdef RELICT_PROBE_TEST_HELPERS
 static bool decode_exclusive_sequence(const uint32_t *insns, size_t avail,
                                       uintptr_t base_pc, const struct image *image,
                                       struct excl_plan *out) {
     return decode_exclusive_sequence_ex(insns, avail, base_pc, image, MAX_EXCL_EXITS, out);
 }
+#endif
 #endif
 
 #ifdef __aarch64__
