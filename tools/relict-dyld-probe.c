@@ -596,7 +596,6 @@ enum {
     DARWIN_PROC_FLAG_LP64 = 0x4u,
     DARWIN_PROC_SRUN = 2u,
     DARWIN_POLICY_TIMESHARE = 1,
-    DARWIN_NODEV = 0xffffffffu,
     DARWIN_MAX_GROUPS = 16,
     DARWIN_KAS_INFO_KERNEL_TEXT_SLIDE = 0,
     DARWIN_PTHREAD_SIZE_MAX = 1024u * 1024u,
@@ -1036,6 +1035,7 @@ static int guest_sigprocmask_apply(uint32_t *cur_mask, int how, bool has_new,
 }
 
 #define DARWIN_RLIM_INFINITY UINT64_C(0x7fffffffffffffff)
+#define DARWIN_NODEV UINT32_C(0xffffffff)
 
 struct darwin_rlimit {
     uint64_t rlim_cur;
@@ -4287,7 +4287,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
             uint64_t ticks = darwin_monotonic_ticks();
             reply_mach(child, r, ticks);
             ++counts->abs_time;
-            snprintf(detail, sizeof(detail), "ticks=%" PRIu64 " hz=%u", ticks, D10AP_TIMEBASE_HZ);
+            snprintf(detail, sizeof(detail), "ticks=%" PRIu64 " hz=%u",
+                     ticks, (unsigned)D10AP_TIMEBASE_HZ);
             log_trap_action(counts->abs_time, region, off, "mach_absolute_time", detail);
             return true;
         }
@@ -4295,7 +4296,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
             uint64_t ticks = darwin_monotonic_ticks();
             reply_mach(child, r, ticks);
             ++counts->cont_time;
-            snprintf(detail, sizeof(detail), "ticks=%" PRIu64 " hz=%u", ticks, D10AP_TIMEBASE_HZ);
+            snprintf(detail, sizeof(detail), "ticks=%" PRIu64 " hz=%u",
+                     ticks, (unsigned)D10AP_TIMEBASE_HZ);
             log_trap_action(counts->cont_time, region, off, "mach_continuous_time", detail);
             return true;
         }
