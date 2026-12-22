@@ -355,7 +355,7 @@ def main():
             for marker in (
                 "PASS: exclusive sequence decoder",
                 "PASS: guest Mach VM arena (map/alloc/dealloc/split/protect/zero-on-reuse/caps/EXEC refusal)",
-                "PASS: Mach IPC/MIG server (host_info/stats/version/page_size/clocks/ports/task/sem)",
+                "PASS: Mach IPC/MIG server (host_info/stats/version/page_size/clocks/atm/multiuser/special_ports/ports/task/sem)",
                 "PASS: pending_step diff checks, sigprocmask rules, VM errno mapping, and bsdthread_register",
                 "PASS: Darwin low-VA placement (ISA_MASK/FAST_DATA_MASK, arena, dyld, stack)",
                 "PASS: Darwin read-only VFS (PID 1/PPID 0, stat64/lstat64, symlinks, open/read/pread/lseek/fcntl/dir/attrlist, EROFS)",

@@ -607,6 +607,12 @@ enum {
     DARWIN_TASK_KERNEL_PORT = 1,
     DARWIN_TASK_HOST_NAME_PORT = 2,
     DARWIN_TASK_BOOTSTRAP_PORT = 4,
+    DARWIN_HOST_LOCAL_NODE = 0,
+    DARWIN_HOST_PORT_SPECIAL = 1,
+    DARWIN_HOST_PRIV_SPECIAL_PORT = 2,
+    DARWIN_HOST_IO_MASTER_SPECIAL_PORT = 3,
+    DARWIN_HOST_SPECIAL_PORT_COUNT = 32,
+    DARWIN_TASK_SPECIAL_PORT_COUNT = 16,
     DARWIN_SYSTEM_CLOCK = 0,
     DARWIN_CALENDAR_CLOCK = 1,
     DARWIN_CLOCK_GET_TIME_RES = 1,
@@ -620,6 +626,13 @@ enum {
     MIG_HOST_GET_CLOCK_SERVICE = 206,
     MIG_HOST_STATISTICS = 216,
     MIG_HOST_STATISTICS64 = 219,
+    MIG_HOST_SET_ATM_DIAGNOSTIC_FLAG = 225,
+    MIG_HOST_GET_ATM_DIAGNOSTIC_FLAG = 226,
+    MIG_HOST_SET_MULTIUSER_CONFIG_FLAGS = 228,
+    MIG_HOST_GET_MULTIUSER_CONFIG_FLAGS = 229,
+    MIG_HOST_CHECK_MULTIUSER_MODE = 230,
+    MIG_HOST_GET_SPECIAL_PORT = 412,
+    MIG_HOST_SET_SPECIAL_PORT = 413,
     MIG_CLOCK_GET_TIME = 1000,
     MIG_CLOCK_GET_ATTRIBUTES = 1001,
     MIG_MACH_PORT_ALLOCATE = 3204,
@@ -629,6 +642,7 @@ enum {
     MIG_MACH_PORT_INSERT_RIGHT = 3214,
     MIG_TASK_INFO = 3405,
     MIG_TASK_GET_SPECIAL_PORT = 3409,
+    MIG_TASK_SET_SPECIAL_PORT = 3410,
     MIG_SEMAPHORE_CREATE = 3418,
 };
 
@@ -1843,12 +1857,30 @@ static const char DARWIN_KERNEL_VERSION_STR[] =
     "Darwin Kernel Version 17.7.0: Mon Jun 18 20:49:10 PDT 2018; "
     "root:xnu-4570.71.2~1/RELEASE_ARM64_T8010";
 
+static void mig_format_u32_reply(uint8_t *reply, uint32_t local_port, uint32_t reply_id,
+                                 uint32_t value, size_t *out_len) {
+    memset(reply, 0, 40);
+    mig_put_header(reply, mig_simple_reply_bits(), 40, local_port, reply_id);
+    mig_put_ndr(reply + 24);
+    mig_put_u32(reply + 32, DARWIN_KERN_SUCCESS);
+    mig_put_u32(reply + 36, value);
+    *out_len = 40;
+}
+
+struct guest_mig_state {
+    uint32_t atm_diagnostic_flag;
+    uint32_t multiuser_config_flags;
+    uint32_t host_special_ports[DARWIN_HOST_SPECIAL_PORT_COUNT];
+    uint32_t task_special_ports[DARWIN_TASK_SPECIAL_PORT_COUNT];
+};
+
 struct guest_mig_env {
     uint32_t host_port;
     uint32_t thread_port;
     uint32_t *calendar_clock_port;
     uint32_t *system_clock_port;
     uint32_t *thread_send_refs;
+    struct guest_mig_state *state;
     uint32_t (*alloc_port)(void *ctx);
     bool (*valid_port)(void *ctx, uint32_t name);
     void *port_ctx;
@@ -2081,6 +2113,101 @@ static bool dispatch_mig_message(const struct guest_mig_env *env,
                                          out_cnt, scratch, out_bytes, out_reply_len, out_kr) &&
                    mig_append_trailer(reply, rcv_size, out_reply_len);
         }
+        case MIG_HOST_SET_ATM_DIAGNOSTIC_FLAG:
+        case MIG_HOST_SET_MULTIUSER_CONFIG_FLAGS: {
+            bool is_atm = msgh_id == MIG_HOST_SET_ATM_DIAGNOSTIC_FLAG;
+            uint32_t bits = mig_get_u32(req + 0);
+            *out_op = is_atm ? "host_set_atm_diagnostic_flag" : "host_set_multiuser_config_flags";
+            if (rcv_size < 36) return false;
+            if ((bits & DARWIN_MACH_MSGH_BITS_COMPLEX) || send_size < 36) {
+                *out_kr = DARWIN_MIG_TYPE_ERROR;
+                mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            uint32_t flag = mig_get_u32(req + 32);
+            if (env->state) {
+                if (is_atm) env->state->atm_diagnostic_flag = flag;
+                else env->state->multiuser_config_flags = flag;
+            }
+            mig_format_error(reply, reply_port, reply_id, DARWIN_KERN_SUCCESS, out_reply_len);
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_HOST_GET_ATM_DIAGNOSTIC_FLAG:
+        case MIG_HOST_GET_MULTIUSER_CONFIG_FLAGS:
+        case MIG_HOST_CHECK_MULTIUSER_MODE: {
+            uint32_t bits = mig_get_u32(req + 0);
+            *out_op = msgh_id == MIG_HOST_GET_ATM_DIAGNOSTIC_FLAG ? "host_get_atm_diagnostic_flag" :
+                      msgh_id == MIG_HOST_GET_MULTIUSER_CONFIG_FLAGS ? "host_get_multiuser_config_flags" :
+                                                                       "host_check_multiuser_mode";
+            if (rcv_size < 36) return false;
+            if (bits & DARWIN_MACH_MSGH_BITS_COMPLEX) {
+                *out_kr = DARWIN_MIG_TYPE_ERROR;
+                mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            if (rcv_size < 40) return false;
+            uint32_t val = 0;
+            if (env->state) {
+                if (msgh_id == MIG_HOST_GET_ATM_DIAGNOSTIC_FLAG)
+                    val = env->state->atm_diagnostic_flag;
+                else if (msgh_id == MIG_HOST_GET_MULTIUSER_CONFIG_FLAGS)
+                    val = env->state->multiuser_config_flags;
+                else
+                    val = env->state->multiuser_config_flags ? 1u : 0u;
+            }
+            mig_format_u32_reply(reply, reply_port, reply_id, val, out_reply_len);
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_HOST_GET_SPECIAL_PORT: {
+            uint32_t bits = mig_get_u32(req + 0);
+            *out_op = "host_get_special_port";
+            if (rcv_size < 36) return false;
+            if ((bits & DARWIN_MACH_MSGH_BITS_COMPLEX) || send_size < 40) {
+                *out_kr = DARWIN_MIG_TYPE_ERROR;
+                mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            int32_t node = (int32_t)mig_get_u32(req + 32);
+            int32_t which = (int32_t)mig_get_u32(req + 36);
+            if (node != DARWIN_HOST_LOCAL_NODE || which < 1 ||
+                which >= DARWIN_HOST_SPECIAL_PORT_COUNT) {
+                *out_kr = DARWIN_KERN_INVALID_ARGUMENT;
+                mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            if (rcv_size < 40) return false;
+            uint32_t port = 0;
+            if (env->state && env->state->host_special_ports[which])
+                port = env->state->host_special_ports[which];
+            else if (which == DARWIN_HOST_PORT_SPECIAL ||
+                     which == DARWIN_HOST_PRIV_SPECIAL_PORT)
+                port = env->host_port;
+            mig_format_port_reply(reply, reply_port, reply_id, port,
+                                  DARWIN_MACH_MSG_TYPE_MOVE_SEND, out_reply_len);
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_HOST_SET_SPECIAL_PORT: {
+            uint32_t bits = mig_get_u32(req + 0);
+            *out_op = "host_set_special_port";
+            if (rcv_size < 36) return false;
+            if (!(bits & DARWIN_MACH_MSGH_BITS_COMPLEX) || send_size < 52 ||
+                mig_get_u32(req + 24) != 1 || req[39] != DARWIN_MACH_MSG_PORT_DESCRIPTOR) {
+                *out_kr = DARWIN_MIG_TYPE_ERROR;
+                mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            uint32_t port = mig_get_u32(req + 28);
+            int32_t which = (int32_t)mig_get_u32(req + 48);
+            if (which < 1 || which >= DARWIN_HOST_SPECIAL_PORT_COUNT) {
+                *out_kr = DARWIN_KERN_INVALID_ARGUMENT;
+            } else if (port && env->valid_port && !env->valid_port(env->port_ctx, port)) {
+                *out_kr = DARWIN_KERN_INVALID_NAME;
+            } else if (env->state) {
+                env->state->host_special_ports[which] = port;
+            }
+            mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
         default:
             return false;
         }
@@ -2212,11 +2339,18 @@ static bool dispatch_mig_message(const struct guest_mig_env *env,
                    mig_append_trailer(reply, rcv_size, out_reply_len);
         }
         case MIG_TASK_GET_SPECIAL_PORT: {
-            if (send_size < 36 || rcv_size < 40) return false;
-            uint32_t which = mig_get_u32(req + 32);
+            if (send_size < 36 || rcv_size < 36) return false;
+            int32_t which = (int32_t)mig_get_u32(req + 32);
             uint32_t port = 0;
             *out_op = "task_get_special_port";
-            if (which == DARWIN_TASK_KERNEL_PORT) port = TASK_PORT;
+            if (which < 1 || which >= DARWIN_TASK_SPECIAL_PORT_COUNT) {
+                *out_kr = DARWIN_KERN_INVALID_ARGUMENT;
+                mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            if (env->state && env->state->task_special_ports[which])
+                port = env->state->task_special_ports[which];
+            else if (which == DARWIN_TASK_KERNEL_PORT) port = TASK_PORT;
             else if (which == DARWIN_TASK_HOST_NAME_PORT) port = env->host_port;
             else if (which == DARWIN_TASK_BOOTSTRAP_PORT) port = 0;
             else {
@@ -2224,8 +2358,31 @@ static bool dispatch_mig_message(const struct guest_mig_env *env,
                 mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
                 return mig_append_trailer(reply, rcv_size, out_reply_len);
             }
+            if (rcv_size < 40) return false;
             mig_format_port_reply(reply, reply_port, reply_id, port,
                                   DARWIN_MACH_MSG_TYPE_MOVE_SEND, out_reply_len);
+            return mig_append_trailer(reply, rcv_size, out_reply_len);
+        }
+        case MIG_TASK_SET_SPECIAL_PORT: {
+            uint32_t bits = mig_get_u32(req + 0);
+            *out_op = "task_set_special_port";
+            if (rcv_size < 36) return false;
+            if (!(bits & DARWIN_MACH_MSGH_BITS_COMPLEX) || send_size < 52 ||
+                mig_get_u32(req + 24) != 1 || req[39] != DARWIN_MACH_MSG_PORT_DESCRIPTOR) {
+                *out_kr = DARWIN_MIG_TYPE_ERROR;
+                mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
+                return mig_append_trailer(reply, rcv_size, out_reply_len);
+            }
+            uint32_t port = mig_get_u32(req + 28);
+            int32_t which = (int32_t)mig_get_u32(req + 48);
+            if (which < 1 || which >= DARWIN_TASK_SPECIAL_PORT_COUNT) {
+                *out_kr = DARWIN_KERN_INVALID_ARGUMENT;
+            } else if (port && env->valid_port && !env->valid_port(env->port_ctx, port)) {
+                *out_kr = DARWIN_KERN_INVALID_NAME;
+            } else if (env->state) {
+                env->state->task_special_ports[which] = port;
+            }
+            mig_format_error(reply, reply_port, reply_id, *out_kr, out_reply_len);
             return mig_append_trailer(reply, rcv_size, out_reply_len);
         }
         case MIG_SEMAPHORE_CREATE: {
@@ -3508,6 +3665,7 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
                                      struct user_pt_regs *r, struct guest_thread *thread,
                                      uint32_t reply_port, uint32_t *host_port,
                                      uint32_t *calendar_clock_port, uint32_t *system_clock_port,
+                                     struct guest_mig_state *mig_state,
                                      struct port_space *ports, struct trap_counts *counts,
                                      unsigned fixture_pid) {
     uintptr_t trap_base = 0;
@@ -3790,6 +3948,7 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
                 .calendar_clock_port = calendar_clock_port,
                 .system_clock_port = system_clock_port,
                 .thread_send_refs = &thread->send_refs,
+                .state = mig_state,
                 .alloc_port = guest_alloc_port_cb,
                 .valid_port = guest_valid_port_cb,
                 .port_ctx = &pctx,
@@ -4480,6 +4639,7 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
     const unsigned fixture_pid = guest_effective_pid(opts);
     unsigned stats = 0, writes = 0, clocks = 0, pid_queries = 0;
     uint32_t host_port = 0, calendar_clock_port = 0, system_clock_port = 0;
+    struct guest_mig_state mig_state = {0};
     struct trap_counts counts = {0};
     enum { STATUS, CREDENTIALS, REGION, NEXT } event = STATUS;
     const char *labels[] = {"Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth", "Eleventh", "Twelfth", "Thirteenth"};
@@ -4873,7 +5033,7 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                 if (opts->allow_exec &&
                     dispatch_allow_exec_trap(child, dyld, opts, &r, &thread, reply_port,
                                              &host_port, &calendar_clock_port, &system_clock_port,
-                                             ports, &counts, fixture_pid)) {
+                                             &mig_state, ports, &counts, fixture_pid)) {
                     ++counts.total;
                     pending_step = true;
                     continue;

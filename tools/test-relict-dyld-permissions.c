@@ -429,12 +429,14 @@ static void check_mig_server(void) {
 
     struct test_port_state pstate = {.next = 7, .host_port = 5, .reply_port = 6};
     uint32_t cal_port = 0, sys_port = 0, thread_refs = 2;
+    struct guest_mig_state mig_state = {0};
     struct guest_mig_env env = {
         .host_port = 5,
         .thread_port = 3,
         .calendar_clock_port = &cal_port,
         .system_clock_port = &sys_port,
         .thread_send_refs = &thread_refs,
+        .state = &mig_state,
         .alloc_port = test_alloc_port,
         .valid_port = test_valid_port,
         .port_ctx = &pstate,
@@ -603,13 +605,201 @@ static void check_mig_server(void) {
         kr != 0 || mig_get_u32(rep + 28) != 10)
         fail("semaphore_create failed");
 
-    // 8. Unknown MIG ID must return false so the tracer dumps full header+payload.
+    // 8. Exact live trace replay (relict-arm64-trace_659de812.log):
+    //    host_set_atm_diagnostic_flag (MIG 225, send_size=36, rcv_size=44,
+    //    bits=0x1513, remote=5, local=7, payload = NDR + uint32_t(1)).
+    {
+        static const uint8_t live_payload[12] = {
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00
+        };
+        memset(req, 0, sizeof(req));
+        mig_put_header(req, 0x1513, 0, 7, MIG_HOST_SET_ATM_DIAGNOSTIC_FLAG);
+        mig_put_u32(req + 8, 5);
+        memcpy(req + 24, live_payload, sizeof(live_payload));
+        if (!dispatch_mig_message(&env, req, 36, 7, rep, 44, &rep_len, &msgh_id, &kr, &op) ||
+            kr != DARWIN_KERN_SUCCESS || msgh_id != 225 || rep_len != 36 ||
+            mig_get_u32(rep + 4) != 36 || mig_get_u32(rep + 12) != 7 ||
+            mig_get_u32(rep + 20) != 325 || mig_get_u32(rep + 32) != 0 ||
+            mig_get_u32(rep + 40) != 8 /* trailer_size */ ||
+            mig_state.atm_diagnostic_flag != 1)
+            fail("live replay host_set_atm_diagnostic_flag (225) failed");
+
+        // Reject complex header and short send_size for 225.
+        mig_put_header(req, DARWIN_MACH_MSGH_BITS_COMPLEX | 0x1513, 36, 7,
+                       MIG_HOST_SET_ATM_DIAGNOSTIC_FLAG);
+        mig_put_u32(req + 8, 5);
+        if (!dispatch_mig_message(&env, req, 36, 7, rep, 44, &rep_len, &msgh_id, &kr, &op) ||
+            kr != DARWIN_MIG_TYPE_ERROR)
+            fail("host_set_atm_diagnostic_flag complex rejection failed");
+        mig_put_header(req, 0x1513, 32, 7, MIG_HOST_SET_ATM_DIAGNOSTIC_FLAG);
+        mig_put_u32(req + 8, 5);
+        if (!dispatch_mig_message(&env, req, 32, 7, rep, 44, &rep_len, &msgh_id, &kr, &op) ||
+            kr != DARWIN_MIG_TYPE_ERROR)
+            fail("host_set_atm_diagnostic_flag short send_size rejection failed");
+
+        // host_get_atm_diagnostic_flag (226) returns stored flag (1).
+        mig_put_header(req, 0x1513, 24, 7, MIG_HOST_GET_ATM_DIAGNOSTIC_FLAG);
+        mig_put_u32(req + 8, 5);
+        if (!dispatch_mig_message(&env, req, 24, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+            kr != DARWIN_KERN_SUCCESS || rep_len != 40 || mig_get_u32(rep + 20) != 326 ||
+            mig_get_u32(rep + 36) != 1 || mig_get_u32(rep + 44) != 8)
+            fail("host_get_atm_diagnostic_flag (226) failed");
+    }
+
+    // 9. Multiuser config/mode routines (228, 229, 230).
+    mig_put_header(req, 0x1513, 24, 7, MIG_HOST_CHECK_MULTIUSER_MODE);
+    mig_put_u32(req + 8, 5);
+    if (!dispatch_mig_message(&env, req, 24, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 36) != 0)
+        fail("host_check_multiuser_mode initial 0 failed");
+    mig_put_header(req, 0x1513, 36, 7, MIG_HOST_SET_MULTIUSER_CONFIG_FLAGS);
+    mig_put_u32(req + 8, 5);
+    mig_put_ndr(req + 24);
+    mig_put_u32(req + 32, 0x3);
+    if (!dispatch_mig_message(&env, req, 36, 7, rep, 44, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_state.multiuser_config_flags != 0x3)
+        fail("host_set_multiuser_config_flags (228) failed");
+    mig_put_header(req, 0x1513, 24, 7, MIG_HOST_GET_MULTIUSER_CONFIG_FLAGS);
+    mig_put_u32(req + 8, 5);
+    if (!dispatch_mig_message(&env, req, 24, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 36) != 0x3)
+        fail("host_get_multiuser_config_flags (229) failed");
+    mig_put_header(req, 0x1513, 24, 7, MIG_HOST_CHECK_MULTIUSER_MODE);
+    mig_put_u32(req + 8, 5);
+    if (!dispatch_mig_message(&env, req, 24, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 36) != 1)
+        fail("host_check_multiuser_mode active failed");
+
+    // 10. host_get_special_port (412) & host_set_special_port (413) round-trip + rejections.
+    mig_put_header(req, 0x1513, 40, 7, MIG_HOST_GET_SPECIAL_PORT);
+    mig_put_u32(req + 8, 5);
+    mig_put_ndr(req + 24);
+    mig_put_u32(req + 32, 0); // HOST_LOCAL_NODE
+    mig_put_u32(req + 36, DARWIN_HOST_PORT_SPECIAL);
+    if (!dispatch_mig_message(&env, req, 40, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || !(mig_get_u32(rep) & DARWIN_MACH_MSGH_BITS_COMPLEX) ||
+        mig_get_u32(rep + 20) != 512 || mig_get_u32(rep + 28) != 5)
+        fail("host_get_special_port HOST_PORT failed");
+    mig_put_u32(req + 36, DARWIN_HOST_PRIV_SPECIAL_PORT);
+    if (!dispatch_mig_message(&env, req, 40, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || !(mig_get_u32(rep) & DARWIN_MACH_MSGH_BITS_COMPLEX) ||
+        mig_get_u32(rep + 20) != 512 || mig_get_u32(rep + 28) != 5)
+        fail("host_get_special_port HOST_PRIV_PORT failed");
+    // Unset slot returns MACH_PORT_NULL (0).
+    mig_put_u32(req + 36, 4);
+    if (!dispatch_mig_message(&env, req, 40, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 28) != 0)
+        fail("host_get_special_port unset slot should be 0");
+    // Reject non-local node, out-of-range slot, and short send_size.
+    mig_put_u32(req + 32, 1);
+    if (!dispatch_mig_message(&env, req, 40, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != DARWIN_KERN_INVALID_ARGUMENT)
+        fail("host_get_special_port non-local node should fail");
+    mig_put_u32(req + 32, 0);
+    mig_put_u32(req + 36, DARWIN_HOST_SPECIAL_PORT_COUNT);
+    if (!dispatch_mig_message(&env, req, 40, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != DARWIN_KERN_INVALID_ARGUMENT)
+        fail("host_get_special_port OOB slot should fail");
+    if (!dispatch_mig_message(&env, req, 36, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != DARWIN_MIG_TYPE_ERROR)
+        fail("host_get_special_port short send_size should fail");
+
+    // Set slot 4 to semaphore port 10 (complex message, 52 bytes), then read back.
+    memset(req, 0, sizeof(req));
+    mig_put_header(req, DARWIN_MACH_MSGH_BITS_COMPLEX | 0x1513, 52, 7, MIG_HOST_SET_SPECIAL_PORT);
+    mig_put_u32(req + 8, 5);
+    mig_put_u32(req + 24, 1); // msgh_descriptor_count
+    mig_put_u32(req + 28, 10);
+    req[38] = DARWIN_MACH_MSG_TYPE_COPY_SEND;
+    req[39] = DARWIN_MACH_MSG_PORT_DESCRIPTOR;
+    mig_put_ndr(req + 40);
+    mig_put_u32(req + 48, 4);
+    if (!dispatch_mig_message(&env, req, 52, 7, rep, 44, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 20) != 513 || mig_state.host_special_ports[4] != 10)
+        fail("host_set_special_port (413) failed");
+    // Read back slot 4 via 412.
+    mig_put_header(req, 0x1513, 40, 7, MIG_HOST_GET_SPECIAL_PORT);
+    mig_put_u32(req + 8, 5);
+    mig_put_ndr(req + 24);
+    mig_put_u32(req + 32, 0);
+    mig_put_u32(req + 36, 4);
+    if (!dispatch_mig_message(&env, req, 40, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 28) != 10)
+        fail("host_get_special_port readback failed");
+    // Reject invalid port name and non-complex request for 413.
+    memset(req, 0, sizeof(req));
+    mig_put_header(req, DARWIN_MACH_MSGH_BITS_COMPLEX | 0x1513, 52, 7, MIG_HOST_SET_SPECIAL_PORT);
+    mig_put_u32(req + 8, 5);
+    mig_put_u32(req + 24, 1);
+    mig_put_u32(req + 28, 999);
+    req[39] = DARWIN_MACH_MSG_PORT_DESCRIPTOR;
+    mig_put_ndr(req + 40);
+    mig_put_u32(req + 48, 4);
+    if (!dispatch_mig_message(&env, req, 52, 7, rep, 44, &rep_len, &msgh_id, &kr, &op) ||
+        kr != DARWIN_KERN_INVALID_NAME)
+        fail("host_set_special_port invalid port should fail");
+    mig_put_header(req, 0x1513, 52, 7, MIG_HOST_SET_SPECIAL_PORT);
+    mig_put_u32(req + 8, 5);
+    if (!dispatch_mig_message(&env, req, 52, 7, rep, 44, &rep_len, &msgh_id, &kr, &op) ||
+        kr != DARWIN_MIG_TYPE_ERROR)
+        fail("host_set_special_port non-complex should fail");
+
+    // 11. task_set_special_port (3410) & task_get_special_port (3409) round-trip + clear.
+    memset(req, 0, sizeof(req));
+    mig_put_header(req, DARWIN_MACH_MSGH_BITS_COMPLEX | 0x1513, 52, 7, MIG_TASK_SET_SPECIAL_PORT);
+    mig_put_u32(req + 8, TASK_PORT);
+    mig_put_u32(req + 24, 1);
+    mig_put_u32(req + 28, 10);
+    req[39] = DARWIN_MACH_MSG_PORT_DESCRIPTOR;
+    mig_put_ndr(req + 40);
+    mig_put_u32(req + 48, DARWIN_TASK_BOOTSTRAP_PORT);
+    if (!dispatch_mig_message(&env, req, 52, 7, rep, 44, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 20) != 3510)
+        fail("task_set_special_port (3410) failed");
+    mig_put_header(req, 0x1513, 36, 7, MIG_TASK_GET_SPECIAL_PORT);
+    mig_put_u32(req + 8, TASK_PORT);
+    mig_put_u32(req + 32, DARWIN_TASK_BOOTSTRAP_PORT);
+    if (!dispatch_mig_message(&env, req, 36, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 28) != 10)
+        fail("task_get_special_port bootstrap readback failed");
+    // Clear bootstrap port back to 0.
+    memset(req, 0, sizeof(req));
+    mig_put_header(req, DARWIN_MACH_MSGH_BITS_COMPLEX | 0x1513, 52, 7, MIG_TASK_SET_SPECIAL_PORT);
+    mig_put_u32(req + 8, TASK_PORT);
+    mig_put_u32(req + 24, 1);
+    mig_put_u32(req + 28, 0);
+    req[39] = DARWIN_MACH_MSG_PORT_DESCRIPTOR;
+    mig_put_ndr(req + 40);
+    mig_put_u32(req + 48, DARWIN_TASK_BOOTSTRAP_PORT);
+    if (!dispatch_mig_message(&env, req, 52, 7, rep, 44, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0)
+        fail("task_set_special_port clear failed");
+    mig_put_header(req, 0x1513, 36, 7, MIG_TASK_GET_SPECIAL_PORT);
+    mig_put_u32(req + 8, TASK_PORT);
+    mig_put_u32(req + 32, DARWIN_TASK_BOOTSTRAP_PORT);
+    if (!dispatch_mig_message(&env, req, 36, 7, rep, 48, &rep_len, &msgh_id, &kr, &op) ||
+        kr != 0 || mig_get_u32(rep + 28) != 0)
+        fail("task_get_special_port cleared readback failed");
+    // Reject invalid slot for 3410.
+    memset(req, 0, sizeof(req));
+    mig_put_header(req, DARWIN_MACH_MSGH_BITS_COMPLEX | 0x1513, 52, 7, MIG_TASK_SET_SPECIAL_PORT);
+    mig_put_u32(req + 8, TASK_PORT);
+    mig_put_u32(req + 24, 1);
+    mig_put_u32(req + 28, 10);
+    req[39] = DARWIN_MACH_MSG_PORT_DESCRIPTOR;
+    mig_put_ndr(req + 40);
+    mig_put_u32(req + 48, DARWIN_TASK_SPECIAL_PORT_COUNT);
+    if (!dispatch_mig_message(&env, req, 52, 7, rep, 44, &rep_len, &msgh_id, &kr, &op) ||
+        kr != DARWIN_KERN_INVALID_ARGUMENT)
+        fail("task_set_special_port OOB slot should fail");
+
+    // 12. Unknown MIG ID must return false so the tracer dumps full header+payload.
     mig_put_header(req, 0x1513, 32, 6, 9999);
     mig_put_u32(req + 8, 5);
     if (dispatch_mig_message(&env, req, 32, 6, rep, 320, &rep_len, &msgh_id, &kr, &op))
         fail("unknown MIG message should return false");
 
-    puts("PASS: Mach IPC/MIG server (host_info/stats/version/page_size/clocks/ports/task/sem)");
+    puts("PASS: Mach IPC/MIG server (host_info/stats/version/page_size/clocks/atm/multiuser/special_ports/ports/task/sem)");
 }
 
 static void check_pending_step_and_bsd_helpers(void) {
