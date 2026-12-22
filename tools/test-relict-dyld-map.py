@@ -360,6 +360,7 @@ def main():
                 "PASS: Darwin low-VA placement (ISA_MASK/FAST_DATA_MASK, arena, dyld, stack)",
                 "PASS: Darwin read-only VFS (PID 1/PPID 0, stat64/lstat64, symlinks, open/read/pread/lseek/fcntl/dir/attrlist, EROFS)",
                 "PASS: launchd BSD/MAC wave (__mac_syscall/ioctl/dup2/sigaction/rlimit/statfs64/proc_info/kqueue/memorystatus)",
+                "PASS: linear region CFG decoder and VFS path/bytes_read log",
             ):
                 if marker not in perm_result.stdout:
                     raise AssertionError(f"missing {marker!r} in {perm_result.stdout!r}")

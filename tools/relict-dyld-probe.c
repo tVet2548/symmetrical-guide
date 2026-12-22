@@ -426,6 +426,7 @@ struct guest_vfs;
 struct trace_options {
     const struct cache_record *records;
     bool denial, credentials, region, diagnostic, allow_exec;
+    uint64_t max_steps;
     uintptr_t stack_low, stack_high;
     uint64_t cache_base, cache_end;
     const struct image *cache, *system_main;
@@ -3610,6 +3611,162 @@ static bool decode_exclusive_sequence_window(const uint32_t *win, size_t win_cou
                                          image, max_exits, out);
 }
 
+#define MAX_LINEAR_CFG_INSNS 64
+#define MAX_LINEAR_WINDOW 512
+
+// Bounded intraprocedural branch/loop coalescer for unpatched sealed tracing.
+// Follows straight-line instructions, safe barriers, and direct branches
+// (B, B.cond, CBZ/CBNZ, TBZ/TBNZ) inside [start_pc - 512, start_pc + 512].
+// Stops strictly BEFORE any BL, BLR, BR, RET, SVC, MRS (including TPIDRRO_EL0),
+// MSR, BRK, LDXR/STXR, or out-of-window/out-of-image edge so the hardware CPU
+// can run hot utility/parser loops natively without rewriting sealed guest text.
+static bool decode_linear_region(const struct image *image, uintptr_t start_pc,
+                                 unsigned max_exits, struct excl_plan *out) {
+    if (!image || !out || (start_pc & 3) || !exec_contains(*image, start_pc, 4))
+        return false;
+    if (max_exits < 1u) return false;
+    if (max_exits > MAX_EXCL_EXITS) max_exits = MAX_EXCL_EXITS;
+
+    struct excl_plan plan = {0};
+    uintptr_t stack[MAX_LINEAR_CFG_INSNS];
+    uintptr_t visited[MAX_LINEAR_CFG_INSNS];
+    unsigned sp = 0, n_visited = 0;
+    bool has_branch = false, has_back_edge = false;
+
+    uintptr_t win_lo = start_pc > MAX_LINEAR_WINDOW ? start_pc - MAX_LINEAR_WINDOW : 0;
+    uintptr_t win_hi = start_pc <= UINTPTR_MAX - MAX_LINEAR_WINDOW
+                           ? start_pc + MAX_LINEAR_WINDOW : UINTPTR_MAX;
+
+    stack[sp++] = start_pc;
+    while (sp) {
+        uintptr_t pc = stack[--sp];
+        bool seen = false;
+        for (unsigned i = 0; i < n_visited; ++i) {
+            if (visited[i] == pc) { seen = true; break; }
+        }
+        if (seen) continue;
+        if (!exec_contains(*image, pc, 4) || n_visited >= MAX_LINEAR_CFG_INSNS) {
+            if (pc == start_pc || !a64_add_exit_cap(&plan, start_pc, pc, max_exits))
+                return false;
+            continue;
+        }
+        uint32_t op = u32((const uint8_t *)pc);
+        if (a64_is_ldxr(op) || a64_is_stxr(op)) {
+            if (pc == start_pc || !a64_add_exit_cap(&plan, start_pc, pc, max_exits))
+                return false;
+            continue;
+        }
+        if ((op & UINT32_C(0x1c000000)) == UINT32_C(0x14000000)) {
+            uintptr_t target = 0;
+            bool cond = false;
+            if (a64_decode_branch(op, pc, &target, &cond)) {
+                bool in_win = (target >= win_lo && target <= win_hi &&
+                               !(target & 3) && exec_contains(*image, target, 4));
+                if (!in_win) {
+                    if (pc == start_pc || !a64_add_exit_cap(&plan, start_pc, pc, max_exits))
+                        return false;
+                    continue;
+                }
+                visited[n_visited++] = pc;
+                has_branch = true;
+                if (target <= pc) has_back_edge = true;
+                if (sp >= MAX_LINEAR_CFG_INSNS) {
+                    if (!a64_add_exit_cap(&plan, start_pc, target, max_exits))
+                        return false;
+                } else {
+                    stack[sp++] = target;
+                }
+                if (cond) {
+                    uintptr_t fall = pc + 4;
+                    if (fall > win_hi || !exec_contains(*image, fall, 4) ||
+                        sp >= MAX_LINEAR_CFG_INSNS) {
+                        if (!a64_add_exit_cap(&plan, start_pc, fall, max_exits))
+                            return false;
+                    } else {
+                        stack[sp++] = fall;
+                    }
+                }
+                continue;
+            }
+            if (!a64_safe_excl_sys(op)) {
+                // Stop before SVC, BRK, MRS (incl. TPIDRRO_EL0), MSR, BL, BLR, BR, RET.
+                if (pc == start_pc || !a64_add_exit_cap(&plan, start_pc, pc, max_exits))
+                    return false;
+                continue;
+            }
+        }
+        visited[n_visited++] = pc;
+        uintptr_t next = pc + 4;
+        if (next > win_hi || !exec_contains(*image, next, 4) ||
+            sp >= MAX_LINEAR_CFG_INSNS) {
+            if (!a64_add_exit_cap(&plan, start_pc, next, max_exits))
+                return false;
+        } else {
+            stack[sp++] = next;
+        }
+    }
+    if (!plan.count) return false;
+    if (!has_branch && n_visited < 4) return false;
+    if (has_branch && n_visited < 2) return false;
+    plan.len_insns = n_visited;
+    plan.has_retry = has_back_edge;
+    *out = plan;
+    return true;
+}
+
+#define MAX_VFS_LOG_PATHS 64
+#define MAX_VFS_LOG_PATH_LEN 160
+
+struct vfs_path_entry {
+    char path[MAX_VFS_LOG_PATH_LEN];
+    char last_op[12];
+    int last_err;
+    unsigned hits;
+    uint64_t bytes_read;
+};
+
+struct vfs_path_log {
+    struct vfs_path_entry entries[MAX_VFS_LOG_PATHS];
+    unsigned count;
+    unsigned dropped;
+};
+
+static void vfs_path_log_record(struct vfs_path_log *log, const char *op,
+                                const char *path, int err) {
+    if (!log || !op || !path || !path[0]) return;
+    for (unsigned i = 0; i < log->count; ++i) {
+        if (!strncmp(log->entries[i].path, path, MAX_VFS_LOG_PATH_LEN - 1)) {
+            ++log->entries[i].hits;
+            log->entries[i].last_err = err;
+            snprintf(log->entries[i].last_op, sizeof(log->entries[i].last_op), "%s", op);
+            return;
+        }
+    }
+    if (log->count >= MAX_VFS_LOG_PATHS) {
+        ++log->dropped;
+        return;
+    }
+    struct vfs_path_entry *e = &log->entries[log->count++];
+    memset(e, 0, sizeof(*e));
+    snprintf(e->path, sizeof(e->path), "%s", path);
+    snprintf(e->last_op, sizeof(e->last_op), "%s", op);
+    e->last_err = err;
+    e->hits = 1;
+}
+
+static void vfs_path_log_add_read(struct vfs_path_log *log, const char *path, uint64_t bytes) {
+    if (!log || !path || !path[0] || !bytes) return;
+    for (unsigned i = 0; i < log->count; ++i) {
+        if (!strncmp(log->entries[i].path, path, MAX_VFS_LOG_PATH_LEN - 1)) {
+            log->entries[i].bytes_read += bytes;
+            return;
+        }
+    }
+    vfs_path_log_record(log, "read", path, 0);
+    if (log->count && !strncmp(log->entries[log->count - 1].path, path, MAX_VFS_LOG_PATH_LEN - 1))
+        log->entries[log->count - 1].bytes_read += bytes;
+}
+
 #ifdef RELICT_PROBE_TEST_HELPERS
 static bool decode_exclusive_sequence(const uint32_t *insns, size_t avail,
                                       uintptr_t base_pc, const struct image *image,
@@ -4120,7 +4277,8 @@ struct trap_counts {
     unsigned issetugid, bsdthread_register, thread_selfid, csops, sysctl, sysctl_miss, getentropy;
     unsigned vfs_stat, vfs_open, vfs_read, vfs_close, vfs_fcntl, vfs_dir, vfs_attr, vfs_miss;
     unsigned mac_syscall, sigaction, rlimit, statfs, kqueue, proc_info, ioctl, misc_bsd;
-    unsigned shared_region, reply_ports_issued, excl_runs, linear_blocks, total;
+    unsigned shared_region, reply_ports_issued, excl_runs, linear_blocks, loop_regions, single_steps, total;
+    struct vfs_path_log vfs_log;
 };
 
 struct guest_port_ctx {
@@ -4228,6 +4386,21 @@ static bool run_exclusive_sequence(pid_t child, const struct image *image,
     else if (counts->excl_runs == 17)
         printf("Exclusive exit: %s+%#" PRIx64 " (further repeats silenced)\n",
                region, (uint64_t)from_off);
+    return true;
+}
+
+static bool run_linear_region(pid_t child, const struct image *image,
+                              struct user_pt_regs *r, struct trap_counts *counts) {
+    if (!image || (r->pc & 3) || !exec_contains(*image, r->pc, 4)) return false;
+    if (!g_hw_bp_slots) {
+        g_hw_bp_slots = get_hw_bp_count(child);
+        printf("Hardware execution breakpoints: %u\n", g_hw_bp_slots);
+    }
+    struct excl_plan plan;
+    if (!decode_linear_region(image, r->pc, g_hw_bp_slots, &plan))
+        return run_linear(child, image, r);
+    run_to_exits(child, r, plan.exits, plan.count);
+    if (plan.has_retry) ++counts->loop_regions;
     return true;
 }
 
@@ -4395,7 +4568,7 @@ static void print_trap_summary(const struct trap_counts *c) {
            "sysctl=%u (miss=%u) getentropy=%u shared_region=%u "
            "vfs=%u/%u/%u/%u/%u/%u/%u (miss=%u) "
            "mac=%u sigact=%u rlim=%u statfs=%u kq=%u pinfo=%u ioctl=%u misc=%u "
-           "excl=%u linear=%u\n",
+           "excl=%u linear=%u loops=%u sstep=%u\n",
            c->total, c->task_self, c->reply_port, c->host_self, c->thread_self,
            c->port_alloc, c->port_mod, c->port_dealloc, c->mach_msg, c->sem_signal,
            c->vm_map, c->vm_alloc, c->vm_dealloc, c->vm_protect, c->mmap_anon,
@@ -4409,7 +4582,20 @@ static void print_trap_summary(const struct trap_counts *c) {
            c->vfs_dir, c->vfs_attr, c->vfs_miss,
            c->mac_syscall, c->sigaction, c->rlimit, c->statfs, c->kqueue,
            c->proc_info, c->ioctl, c->misc_bsd,
-           c->excl_runs, c->linear_blocks);
+           c->excl_runs, c->linear_blocks, c->loop_regions, c->single_steps);
+    if (c->vfs_log.count) {
+        printf("VFS paths touched (%u unique%s):\n",
+               c->vfs_log.count, c->vfs_log.dropped ? ", truncated" : "");
+        for (unsigned i = 0; i < c->vfs_log.count; ++i) {
+            const struct vfs_path_entry *e = &c->vfs_log.entries[i];
+            if (e->bytes_read)
+                printf("  [%s err=%d hits=%u read=%" PRIu64 "] %s\n",
+                       e->last_op, e->last_err, e->hits, e->bytes_read, e->path);
+            else
+                printf("  [%s err=%d hits=%u] %s\n",
+                       e->last_op, e->last_err, e->hits, e->path);
+        }
+    }
 }
 
 // Linux arm64 defines user_pt_regs.regs as __u64 (unsigned long long), which
@@ -4813,6 +4999,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
             err = DARWIN_EFAULT;
         if (!err && !is_pread && g->kind == GFD_REG)
             g->offset += (int64_t)got;
+        if (!err && got && g->path[0])
+            vfs_path_log_add_read(&counts->vfs_log, g->path, (uint64_t)got);
         reply_bsd(child, r, err, err ? 0 : (uint64_t)got, 0);
         ++counts->vfs_read;
         snprintf(detail, sizeof(detail), "%s fd=%d req=%zu got=%zu err=%d",
@@ -4951,6 +5139,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         if (!err) err = guest_vfs_open(opts->vfs, path, oflags, &new_fd);
         if (err == DARWIN_ENOENT) ++counts->vfs_miss;
         ++counts->vfs_open;
+        if (err != DARWIN_EFAULT)
+            vfs_path_log_record(&counts->vfs_log, "open", path, err);
         reply_bsd(child, r, err, err ? 0 : (uint64_t)new_fd, 0);
         snprintf(detail, sizeof(detail), "\"%.160s\" flags=%#x fd=%d err=%d",
                  err == DARWIN_EFAULT ? "<efault>" : path, oflags, new_fd, err);
@@ -5010,6 +5200,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         }
         if (err == DARWIN_ENOENT) ++counts->vfs_miss;
         ++counts->vfs_stat;
+        if (err != DARWIN_EFAULT)
+            vfs_path_log_record(&counts->vfs_log, "access", path, err);
         reply_bsd(child, r, err, 0, 0);
         snprintf(detail, sizeof(detail), "\"%.160s\" mode=%#x err=%d",
                  err == DARWIN_EFAULT ? "<efault>" : path, amode, err);
@@ -5342,6 +5534,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         }
         if (err == DARWIN_ENOENT) ++counts->vfs_miss;
         ++counts->vfs_stat;
+        if (err != DARWIN_EFAULT)
+            vfs_path_log_record(&counts->vfs_log, "readlink", path, err);
         reply_bsd(child, r, err, err ? 0 : (uint64_t)copy_n, 0);
         snprintf(detail, sizeof(detail), "\"%.160s\" len=%zu err=%d",
                  err == DARWIN_EFAULT ? "<efault>" : path, copy_n, err);
@@ -5434,6 +5628,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
                  err == DARWIN_EFAULT ? "<efault>" : path,
                  err ? 0u : (unsigned)vfs_u16(st + 4), err);
         const char *sname = call.num == 340 ? "lstat64" : (is_at ? "fstatat64" : "stat64");
+        if (err != DARWIN_EFAULT)
+            vfs_path_log_record(&counts->vfs_log, sname, path, err);
         log_trap_action(counts->vfs_stat, region, off, sname, detail);
         if (err == DARWIN_ENOENT && counts->vfs_stat > 16 && counts->vfs_miss <= 32)
             printf("%s+%#" PRIx64 ": vfs miss %s %s\n", region, off, sname, detail);
@@ -5985,10 +6181,13 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
     bool entered_cache = false, entered_main = false;
     uintptr_t last_sample_pc = 0;
     unsigned same_sample_count = 0;
-    const unsigned budget = opts->allow_exec ? 8388608 : opts->system_main ? 786432 : opts->diagnostic ? 196608 : 65536;
+    const uint64_t budget = opts->max_steps ? opts->max_steps :
+                            opts->allow_exec ? UINT64_C(67108864) :
+                            opts->system_main ? UINT64_C(786432) :
+                            opts->diagnostic ? UINT64_C(196608) : UINT64_C(65536);
     const struct image *exec_cache = opts->allow_exec ? opts->cache : NULL;
     const struct image *exec_main = opts->allow_exec ? opts->system_main : NULL;
-    for (unsigned step = 0; ; ++step) {
+    for (uint64_t step = 0; ; ++step) {
         // Record selection of cache or main-image targets. Stop before the first
         // instruction unless verified sealed execution mode explicitly allows PROT_EXEC.
         if (opts->diagnostic && !(r.pc & 3)) {
@@ -6041,7 +6240,7 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
             in_dyld ? dyld :
             (exec_cache && pc_base == exec_cache->base) ? exec_cache : exec_main;
         if (opts->diagnostic && step && step % 32768 == 0) {
-            printf("Trace step=%u %s+%#" PRIx64 " x0=%#" PRIx64 " x1=%#" PRIx64 "\n",
+            printf("Trace step=%" PRIu64 " %s+%#" PRIx64 " x0=%#" PRIx64 " x1=%#" PRIx64 "\n",
                    step, pc_region, (uint64_t)(r.pc - pc_base),
                    (uint64_t)r.regs[0], (uint64_t)r.regs[1]);
             if (r.pc == last_sample_pc) {
@@ -6061,7 +6260,7 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
             bool lookup = fast_lookup && r.pc == dyld->base + 0x129d0;
             if (opts->diagnostic && run_bounded_sequence(child, *dyld, &r, lookup)) {
                 if (lookup && (++lookups == 1 || lookups % 128 == 0))
-                    printf("Symbol lookups: %u stop=dyld+%#" PRIx64 " step=%u\n",
+                    printf("Symbol lookups: %u stop=dyld+%#" PRIx64 " step=%" PRIu64 "\n",
                            lookups, (uint64_t)(r.pc - dyld->base), step);
                 continue;
             }
@@ -6070,7 +6269,9 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
             run_exclusive_sequence(child, pc_image, pc_region, pc_base, &r, &counts)) {
             continue;
         }
-        if ((large_job || opts->allow_exec) && !pending_step && run_linear(child, pc_image, &r)) {
+        if ((large_job || opts->allow_exec) && !pending_step &&
+            (opts->allow_exec ? run_linear_region(child, pc_image, &r, &counts)
+                              : run_linear(child, pc_image, &r))) {
             ++counts.linear_blocks;
             if (in_dyld) ++blocks;
             continue;
@@ -6080,6 +6281,7 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
             ++reads;
             continue;
         }
+        ++counts.single_steps;
         if (ptrace(PTRACE_SINGLESTEP, child, 0, 0) < 0) sysfail("step to next trap");
         uintptr_t previous_pc = r.pc;
         int status = wait_child(child);
@@ -6395,7 +6597,7 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
         stall_base == dyld->base && !strcmp(stall_region, "dyld") ? dyld :
         (exec_cache && stall_base == exec_cache->base) ? exec_cache : exec_main;
     dump_stall_insns(stderr, stall_img, stall_region, stall_base, r.pc);
-    fprintf(stderr, "Trace limit: steps=%u pc=%#" PRIx64 " lr=%#" PRIx64 "\n",
+    fprintf(stderr, "Trace limit: steps=%" PRIu64 " pc=%#" PRIx64 " lr=%#" PRIx64 "\n",
             budget, (uint64_t)r.pc, (uint64_t)r.regs[30]);
     return false;
 }
@@ -6458,7 +6660,7 @@ static int probe(struct image dyld, uintptr_t sp, bool trace_reply_port, bool tr
                   bool trace_thread_pointer, const struct trace_options *opts) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     fflush(stdout);
-    alarm(opts->system_main ? 360 : opts->diagnostic ? 150 : 20);
+    alarm(opts->allow_exec ? 900 : opts->system_main ? 360 : opts->diagnostic ? 150 : 20);
     pid_t child = filtered_child();
     bool observed = true;
     struct user_pt_regs r = read_regs(child);
@@ -6535,23 +6737,38 @@ int main(int argc, char **argv) {
 #endif
     bool sealed = argc > 1 && !strcmp(argv[1], "--sealed");
     int vfs_fd = -1;
-    bool has_vfs_flag = sealed && argc == 9 && !strcmp(argv[7], "--vfs-fd");
-    bool sealed_trace = sealed && (argc == 7 || has_vfs_flag) && !strncmp(argv[2], "--trace-", 8);
+    uint64_t max_steps = 0;
+    bool sealed_trace = sealed && argc >= 7 && !strncmp(argv[2], "--trace-", 8);
     if (sealed && !sealed_trace && argc != 6) return 2;
-    if (has_vfs_flag) {
-        char *end = NULL;
-        errno = 0;
-        long parsed = strtol(argv[8], &end, 10);
-        if (errno || end == argv[8] || *end || parsed < 3 || parsed > INT32_MAX)
-            fail("invalid VFS socket descriptor");
-        int so_type = 0;
-        socklen_t so_len = sizeof(so_type);
-        if (getsockopt((int)parsed, SOL_SOCKET, SO_TYPE, &so_type, &so_len) < 0 ||
-            so_type != SOCK_SEQPACKET)
-            fail("expected AF_UNIX SOCK_SEQPACKET VFS descriptor");
-        if (fcntl((int)parsed, F_SETFD, FD_CLOEXEC) < 0)
-            sysfail("set CLOEXEC on VFS descriptor");
-        vfs_fd = (int)parsed;
+    if (sealed_trace) {
+        for (int i = 7; i < argc; i += 2) {
+            if (i + 1 >= argc) return 2;
+            if (!strcmp(argv[i], "--vfs-fd")) {
+                char *end = NULL;
+                errno = 0;
+                long parsed = strtol(argv[i + 1], &end, 10);
+                if (errno || end == argv[i + 1] || *end || parsed < 3 || parsed > INT32_MAX)
+                    fail("invalid VFS socket descriptor");
+                int so_type = 0;
+                socklen_t so_len = sizeof(so_type);
+                if (getsockopt((int)parsed, SOL_SOCKET, SO_TYPE, &so_type, &so_len) < 0 ||
+                    so_type != SOCK_SEQPACKET)
+                    fail("expected AF_UNIX SOCK_SEQPACKET VFS descriptor");
+                if (fcntl((int)parsed, F_SETFD, FD_CLOEXEC) < 0)
+                    sysfail("set CLOEXEC on VFS descriptor");
+                vfs_fd = (int)parsed;
+            } else if (!strcmp(argv[i], "--max-steps")) {
+                char *end = NULL;
+                errno = 0;
+                unsigned long long parsed = strtoull(argv[i + 1], &end, 10);
+                if (errno || end == argv[i + 1] || *end ||
+                    parsed < 1000ULL || parsed > 536870912ULL)
+                    fail("invalid --max-steps (expected 1000..536870912)");
+                max_steps = (uint64_t)parsed;
+            } else {
+                return 2;
+            }
+        }
     }
     bool diagnostic = sealed_trace || (argc == 5 && !strcmp(argv[3], "--console"));
     const struct system_target *target = NULL;
@@ -6578,7 +6795,7 @@ int main(int argc, char **argv) {
     bool fixture_mode = map_only || trace_reply_port || trace_thread_id || trace_thread_pointer;
     if (!system_path && (!fixture_mode || !strncmp(argv[2], "--", 2))) {
         fprintf(stderr, "usage: %s --sealed --map-TARGET DYLD_FD MAIN_FD CACHE_FD\n", argv[0]);
-        fprintf(stderr, "usage: %s --sealed --trace-TARGET DYLD_FD MAIN_FD CACHE_FD METADATA_FD\n", argv[0]);
+        fprintf(stderr, "usage: %s --sealed --trace-TARGET DYLD_FD MAIN_FD CACHE_FD METADATA_FD [--vfs-fd FD] [--max-steps N]\n", argv[0]);
         fprintf(stderr, "usage: %s PREPARED_ROOT --map-launchd | --map-springboard | --map-backboardd | "
                         "(--launchd|--backboardd|--springboard) --console METADATA | IOS_MAIN_MACHO "
                         "[--map-only|--reply-port|--thread-id|--thread-pointer|--test-csops-denial|--credentials|--region|--cache-stat METADATA|--cache-data METADATA|--console METADATA]\n", argv[0]);
@@ -6618,7 +6835,7 @@ int main(int argc, char **argv) {
     free(cache_path);
     struct trace_options opts = {
         .diagnostic = diagnostic, .allow_exec = allow_exec, .denial = test_denial,
-        .credentials = credentials, .region = region,
+        .credentials = credentials, .region = region, .max_steps = max_steps,
         .cache_base = cache.base, .cache_end = cache.high, .cache = &cache,
         .system_main = target && diagnostic ? &main : NULL, .target = target
     };

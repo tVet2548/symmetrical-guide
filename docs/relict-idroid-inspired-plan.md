@@ -2,14 +2,15 @@
 
 ## 1. Current Milestone (Live `ubuntu-24.04-arm` Evidence)
 
-Verified sealed trace from `.github/workflows/relict-arm64-trace.yml` (`relict-arm64-trace_9e912e89.log`):
+Verified sealed trace from `.github/workflows/relict-arm64-trace.yml` (`relict-arm64-trace_bfbf6aa0.log`):
 
 1. All 5 `15G77` (`D10AP`, iPhone9,1) artifacts passed `BuildManifest` SHA-384, `CodeDirectory`, and sealed `memfd` checks (`dyld`, `launchd` `LC_MAIN=0x10000e824`, `backboardd`, `SpringBoard`, `dyld_shared_cache_arm64`).
-2. **`dyld` handed off execution into `launchd` (`Entered Launchd: pc=0x10000f350 offset=0xf350 lr=0x1800b29f0`), cleared `ioctl(1, FIODTYPE)` and `write_nocancel`, and printed the first real `15G77` guest console line: `Guest console (fd=1): launchd cannot be run directly.`** followed by `exit(78)` (`x16=1`, `x0=0x4e`, `EX_CONFIG`) with `Hardware execution breakpoints: 6`, `excl=1868`, `linear=81264`, `dispatched=59`, `mac=1`, `mach_msg=5`, `vfs=6/2/1/1/0/0/0 (miss=5)`, `ioctl=2`.
-3. **Root causes & fixes from `9e912e89.log`:**
-   - **Direct-run `isatty(STDOUT_FILENO)` check:** `launchd` immediately called `ioctl(1, FIODTYPE)` (`0x4004667a`) and branched straight to printing `"launchd cannot be run directly.\n"` (with `x4=0x100035c8e`) because `FIODTYPE` returned `D_TTY=3` on implicit `fd=1`. XNU spawns PID 1 without an interactive tty on `fd 0..2`, so `guest_vfs_ioctl()` now returns `ENOTTY=25` for PID 1's implicit stdio (`fd 0..2`) while keeping explicit `open("/dev/console")` fds and non-PID-1 stdio as `D_TTY=3` and keeping `write`/`write_nocancel`/`writev` on `fd 1/2` forwarding boot logs to the host console. Verified `build_stack()` already matches XNU's PID-1 layout (`argc=1`, `argv[0]="/sbin/launchd"`, empty `envp`, `apple[0]="executable_path=/sbin/launchd"`, `apple[1]="stack_guard=0x..."`).
-   - **`_RLIMIT_POSIX_FLAG` (`0x1000`):** `getrlimit(0x1008)` (`4104 = _RLIMIT_POSIX_FLAG | RLIMIT_NOFILE`) returned `EINVAL=22`. `guest_rlimit_get()`/`guest_rlimit_set()` now mask off `DARWIN_RLIMIT_POSIX_FLAG (0x1000u)` before bounds checking.
-   - **Darwin BSD `exit` (`1`):** `allow_exec` mode now logs `Guest exit: status=%d`, prints the trap summary, and terminates cleanly instead of reporting an unhandled syscall.
+2. **`"launchd cannot be run directly."` is completely gone.** `launchd` booted in genuine PID-1 mode, cleared `ioctl(1, FIODTYPE)`/`TIOCGETA` (`ENOTTY=25`), reopened `/dev/null` onto `fd 0..2`, queried `kern.bootargs`/`kern.minimalboot`/`hw.machine`/`kern.osrelease`/`hw.targettype`, opened `/System/Library/LaunchDaemons/com.apple.jetsamproperties.D10.plist` (`fd=13`), mapped a 48 KiB heap buffer, read all `41,294` bytes, and actively parsed `~28.4 KiB` (`69%`) through `CoreFoundation`/`libxpc` before hitting the `8,388,608` step budget (`dispatched=78`, `sysctl=10`, `vfs=6/7/2/4/3/0/0`, `excl=87068`, `linear=1270593`).
+3. **Why step budget alone wasn't enough & fixes applied:**
+   - Straight-line-only `run_linear()` forced single-stepping across every branch inside XML/CF parsing (`~7M` single-steps for one 41 KiB plist), and the 64M-step run would also have tripped `alarm(360)` / Python `timeout=420`.
+   - Added **`decode_linear_region()`** (bounded intraprocedural branch/loop coalescer using pure hardware breakpoints on up to `hw_bp_slots` exits, zero text rewriting, stopping strictly before `BL`/`BLR`/`BR`/`RET`/`SVC`/`MRS`/`MSR`/`BRK`/`LDXR`/`STXR` and out-of-window/out-of-image edges) so hot parser loops (`strlen`, `memchr`, XML scanning) run natively in a single `PTRACE_CONT`.
+   - Raised default `allow_exec` budget to `67,108,864` (64M steps) with `--max-steps N` override in `relict-dyld-probe.c`, `relict-provenance.py`, and `.github/workflows/relict-arm64-trace.yml`, and bumped `alarm()` to `900`s / Python subprocess timeout to `960`s.
+   - Added `loops=` and `sstep=` counters plus a deduplicated `VFS paths touched` summary (op, errno, hit count, bytes read) printed alongside `Allow-exec trap summary`.
 
 ## 2. Design Philosophy: Inspired by `tiann/iDroid`, Original to Relict
 

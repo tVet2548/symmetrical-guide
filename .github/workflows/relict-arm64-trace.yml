@@ -8,6 +8,11 @@ on:
         required: false
         type: string
         default: ""
+      max_steps:
+        description: Optional step budget override for --max-steps (default probe value is 67108864)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -131,9 +136,15 @@ jobs:
           ls -lh "$DMG_PATH"
 
       - name: Run verified sealed ARM64 launchd trace
+        env:
+          MAX_STEPS: ${{ inputs.max_steps }}
         run: |
           set -o pipefail
-          python3 -B tools/relict-provenance.py "$DMG_PATH" "$PROBE_BIN" --trace --target launchd 2>&1 | tee "$TRACE_LOG"
+          EXTRA_ARGS=()
+          if [ -n "$MAX_STEPS" ]; then
+            EXTRA_ARGS+=(--max-steps "$MAX_STEPS")
+          fi
+          python3 -B tools/relict-provenance.py "$DMG_PATH" "$PROBE_BIN" --trace --target launchd "${EXTRA_ARGS[@]}" 2>&1 | tee "$TRACE_LOG"
 
       - name: Upload ARM64 trace log artifact
         if: always()

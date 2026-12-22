@@ -1583,6 +1583,170 @@ static int check_vfs_sock_client(int fd) {
     return 0;
 }
 
+static void check_linear_region_and_vfs_log(void) {
+    // Allocate a writable code buffer representing a verified executable segment
+    // (never executed on host; decoded directly by decode_linear_region).
+    uint32_t *code = mmap(NULL, (size_t)page, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (code == MAP_FAILED) sysfail("mmap test linear region buffer");
+    uintptr_t base = (uintptr_t)code;
+    struct image img = {0};
+    img.count = 1;
+    img.base = base;
+    img.low = base;
+    img.high = base + (uint64_t)page;
+    img.exec_mapped = true;
+    img.segments[0] = (struct segment){
+        .va = base,
+        .size = (uint64_t)page,
+        .off = 0,
+        .bytes = (uint64_t)page,
+        .prot = PROT_READ | PROT_EXEC,
+    };
+    struct excl_plan plan;
+
+    // 1. Straight-line 4 insns stopping strictly before RET.
+    const uint32_t sl4[] = {
+        0xd503201f, // +0x00: nop
+        0x91000400, // +0x04: add x0, x0, #1
+        0x91000821, // +0x08: add x1, x1, #2
+        0xd5033bbf, // +0x0c: dmb ish
+        0xd65f03c0, // +0x10: ret (exit)
+    };
+    memcpy(code, sl4, sizeof(sl4));
+    if (!decode_linear_region(&img, base, 6, &plan) ||
+        plan.count != 1 || plan.len_insns != 4 || plan.has_retry ||
+        !has_exit(&plan, base + 0x10))
+        fail("linear region straight-line 4-insn decode failed");
+
+    // 2. Straight-line 2 insns below minimum threshold (4) must return false.
+    const uint32_t sl2[] = {
+        0xd503201f, // +0x00: nop
+        0x91000400, // +0x04: add x0, x0, #1
+        0xd65f03c0, // +0x08: ret
+    };
+    memcpy(code, sl2, sizeof(sl2));
+    if (decode_linear_region(&img, base, 6, &plan))
+        fail("linear region accepted straight-line sequence shorter than 4 insns");
+
+    // 3. Tight loop with back-edge to start_pc (while (*p) p++;).
+    const uint32_t loop[] = {
+        0x39400008, // +0x00: ldrb w8, [x0]
+        0x34000068, // +0x04: cbz  w8, +0x10 (exit)
+        0x91000400, // +0x08: add  x0, x0, #1
+        0x17fffffd, // +0x0c: b    -0x0c (+0x00)
+        0xd65f03c0, // +0x10: ret (exit)
+    };
+    memcpy(code, loop, sizeof(loop));
+    if (!decode_linear_region(&img, base, 6, &plan) ||
+        plan.count != 1 || !plan.has_retry || !has_exit(&plan, base + 0x10))
+        fail("linear region tight loop decode failed");
+
+    // 4. Diamond if/else joining before RET.
+    const uint32_t diamond[] = {
+        0x34000060, // +0x00: cbz  w0, +0x0c
+        0x11000400, // +0x04: add  w0, w0, #1
+        0x14000002, // +0x08: b    +0x10
+        0x11000800, // +0x0c: add  w0, w0, #2
+        0xd65f03c0, // +0x10: ret (exit)
+    };
+    memcpy(code, diamond, sizeof(diamond));
+    if (!decode_linear_region(&img, base, 6, &plan) ||
+        plan.count != 1 || plan.has_retry || !has_exit(&plan, base + 0x10))
+        fail("linear region diamond CFG decode failed");
+
+    // 5. Unsafe instructions (BL, RET, BR, SVC, MRS TPIDRRO_EL0, LDXR, STXR)
+    //    must fail at start_pc and stop strictly AT the unsafe PC after a prefix.
+    const uint32_t unsafe_ops[] = {
+        0x94000004, // bl +0x10
+        0xd65f03c0, // ret
+        0xd61f0000, // br x0
+        0xd4001001, // svc #0x80
+        0xd53bd060, // mrs x0, TPIDRRO_EL0
+        0xc85f7c09, // ldxr x9, [x0]
+        0xc8097c08, // stxr w9, x8, [x0]
+    };
+    for (size_t i = 0; i < sizeof(unsafe_ops) / sizeof(unsafe_ops[0]); ++i) {
+        code[0] = unsafe_ops[i];
+        if (decode_linear_region(&img, base, 6, &plan))
+            fail("linear region failed to reject unsafe instruction at start_pc");
+        code[0] = 0xd503201f; // nop
+        code[1] = 0x91000400; // add x0, x0, #1
+        code[2] = 0x91000821; // add x1, x1, #2
+        code[3] = 0x91000c42; // add x2, x2, #3
+        code[4] = unsafe_ops[i];
+        if (!decode_linear_region(&img, base, 6, &plan) ||
+            plan.count != 1 || !has_exit(&plan, base + 0x10))
+            fail("linear region did not stop strictly at unsafe instruction");
+    }
+
+    // 6. Out-of-window branch (b +0x400 > MAX_LINEAR_WINDOW=512) exits AT the branch.
+    const uint32_t oow[] = {
+        0xd503201f, // +0x00: nop
+        0x91000400, // +0x04: add x0, x0, #1
+        0x91000821, // +0x08: add x1, x1, #2
+        0x91000c42, // +0x0c: add x2, x2, #3
+        0x14000100, // +0x10: b +0x400 (out of window)
+    };
+    memcpy(code, oow, sizeof(oow));
+    if (!decode_linear_region(&img, base, 6, &plan) ||
+        plan.count != 1 || !has_exit(&plan, base + 0x10))
+        fail("linear region out-of-window branch should exit at branch PC");
+
+    // 7. Infinite self-loop (b .) must return false (zero exits).
+    code[0] = 0x14000000;
+    if (decode_linear_region(&img, base, 6, &plan))
+        fail("linear region accepted infinite self-loop");
+
+    // 8. Too many distinct exits (> max_exits) must return false.
+    const uint32_t many_exits[] = {
+        0x34000100, // +0x00: cbz w0, +0x20 (exit 1)
+        0x34000121, // +0x04: cbz w1, +0x28 (exit 2)
+        0x34000142, // +0x08: cbz w2, +0x30 (exit 3)
+        0x34000163, // +0x0c: cbz w3, +0x38 (exit 4)
+        0xd65f03c0, // +0x10: ret (exit 5)
+    };
+    memcpy(code, many_exits, sizeof(many_exits));
+    // Place RETs at the exit targets so they remain inside the executable window.
+    code[0x20 / 4] = 0xd65f03c0;
+    code[0x28 / 4] = 0xd65f03c0;
+    code[0x30 / 4] = 0xd65f03c0;
+    code[0x38 / 4] = 0xd65f03c0;
+    if (decode_linear_region(&img, base, 4, &plan))
+        fail("linear region accepted region exceeding max_exits");
+    if (!decode_linear_region(&img, base, 5, &plan) || plan.count != 5)
+        fail("linear region rejected 5-exit region when max_exits=5");
+
+    munmap(code, (size_t)page);
+
+    // 9. VFS path log deduplication, bytes_read accumulation, and overflow cap.
+    struct vfs_path_log vlog = {0};
+    const char *plist = "/System/Library/LaunchDaemons/com.apple.jetsamproperties.D10.plist";
+    vfs_path_log_record(&vlog, "open", plist, 0);
+    vfs_path_log_record(&vlog, "fstat64", plist, 0);
+    vfs_path_log_add_read(&vlog, plist, 4096);
+    vfs_path_log_add_read(&vlog, plist, 37198);
+    if (vlog.count != 1 || vlog.dropped != 0 ||
+        strcmp(vlog.entries[0].path, plist) != 0 ||
+        strcmp(vlog.entries[0].last_op, "fstat64") != 0 ||
+        vlog.entries[0].last_err != 0 || vlog.entries[0].hits != 2 ||
+        vlog.entries[0].bytes_read != 41294)
+        fail("vfs_path_log deduplication or bytes_read mismatch");
+    vfs_path_log_add_read(&vlog, "/unseen/file", 512);
+    if (vlog.count != 2 || strcmp(vlog.entries[1].last_op, "read") != 0 ||
+        vlog.entries[1].bytes_read != 512 || vlog.entries[1].hits != 1)
+        fail("vfs_path_log unseen read entry mismatch");
+    for (unsigned i = 2; i < MAX_VFS_LOG_PATHS + 3; ++i) {
+        char p[64];
+        snprintf(p, sizeof(p), "/tmp/path_%u", i);
+        vfs_path_log_record(&vlog, "stat64", p, 2);
+    }
+    if (vlog.count != MAX_VFS_LOG_PATHS || vlog.dropped != 3)
+        fail("vfs_path_log cap/dropped tracking mismatch");
+
+    puts("PASS: linear region CFG decoder and VFS path/bytes_read log");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--test-vfs-sock")) {
         char *end = NULL;
@@ -1642,6 +1806,7 @@ int main(int argc, char **argv) {
     check_darwin_low_va(&dyld, &exec_launchd);
     check_darwin_vfs();
     check_launchd_bsd_mac_wave();
+    check_linear_region_and_vfs_log();
     // Inspection mode must still strip PROT_EXEC even if allow_exec is passed.
     munmap((void *)exec_launchd.base, exec_launchd.high - exec_launchd.low);
     struct image inspected_exec = map_macho(argv[1], SYSTEM_MAIN, true, true);

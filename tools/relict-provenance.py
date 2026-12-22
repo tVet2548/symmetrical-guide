@@ -82,7 +82,7 @@ def check_images(files, *, audit=False, root=None):
         return verified and result["cms"] == "verified"
 
 
-def verify_and_map(dmg, probe, root=None, *, trace=False, selected_targets=None):
+def verify_and_map(dmg, probe, root=None, *, trace=False, selected_targets=None, max_steps=None):
     digest = fetch_system_digest()
     print(f"Apple HTTPS 15G77 D10AP System SHA384 {digest.hex()}", flush=True)
     with ExitStack() as stack:
@@ -108,9 +108,11 @@ def verify_and_map(dmg, probe, root=None, *, trace=False, selected_targets=None)
                     name = TARGETS[option]
                     fds = (files[DYLD], files[name], files[CACHE], metadata_fd)
                     vfs_fd = vfs_server.client_fd
-                    subprocess.run([probe, "--sealed", "--trace-" + option, *map(str, fds),
-                                    "--vfs-fd", str(vfs_fd)],
-                                   pass_fds=(*fds, vfs_fd), check=True, timeout=420)
+                    cmd = [probe, "--sealed", "--trace-" + option, *map(str, fds),
+                           "--vfs-fd", str(vfs_fd)]
+                    if max_steps is not None:
+                        cmd.extend(["--max-steps", str(max_steps)])
+                    subprocess.run(cmd, pass_fds=(*fds, vfs_fd), check=True, timeout=960)
             else:
                 for option in chosen:
                     name = TARGETS[option]
@@ -132,6 +134,8 @@ if __name__ == "__main__":
     parser.add_argument("--apple-root", type=Path, help="AppleIncRootCertificate.cer (DER)")
     parser.add_argument("--trace", action="store_true",
                         help="run verified sealed snapshots with PROT_EXEC via --sealed --trace-TARGET")
+    parser.add_argument("--max-steps", type=int, default=None,
+                        help="override probe allow-exec step budget (1000..536870912)")
     parser.add_argument("--target", dest="targets", action="append", choices=tuple(TARGETS),
                         help="target executable for mapping or --trace (repeatable)")
     args = parser.parse_args()
@@ -139,6 +143,10 @@ if __name__ == "__main__":
         parser.error("supply either a probe or --signatures-only [--apple-root DER]")
     if args.signatures_only and (args.trace or args.targets):
         parser.error("--signatures-only cannot be combined with --trace or --target")
+    if args.max_steps is not None and not (1000 <= args.max_steps <= 536870912):
+        parser.error("--max-steps must be between 1000 and 536870912")
+    if args.max_steps is not None and not args.trace:
+        parser.error("--max-steps requires --trace")
     try:
         if args.signatures_only:
             complete = verify_and_map(args.dmg, None, args.apple_root)
@@ -146,6 +154,7 @@ if __name__ == "__main__":
                   "| Process authorization: unavailable.")
             raise SystemExit(0 if complete else 2)
         verify_and_map(args.dmg, args.probe.resolve(strict=True),
-                       trace=args.trace, selected_targets=args.targets)
+                       trace=args.trace, selected_targets=args.targets,
+                       max_steps=args.max_steps)
     except (OSError, ValueError, HTTPException, subprocess.SubprocessError) as error:
         parser.exit(1, f"Provenance check failed: {error}\n")
