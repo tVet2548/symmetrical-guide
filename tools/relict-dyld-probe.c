@@ -489,6 +489,7 @@ enum {
     DARWIN_EISDIR = 21,
     DARWIN_EINVAL = 22,
     DARWIN_EMFILE = 24,
+    DARWIN_ENOTTY = 25,
     DARWIN_ESPIPE = 29,
     DARWIN_EROFS = 30,
     DARWIN_ENOTSUP = 45,
@@ -1036,6 +1037,27 @@ static int guest_sigprocmask_apply(uint32_t *cur_mask, int how, bool has_new,
 
 #define DARWIN_RLIM_INFINITY UINT64_C(0x7fffffffffffffff)
 #define DARWIN_NODEV UINT32_C(0xffffffff)
+
+// XNU 4570.71.2 bsd/sys/conf.h, sys/filio.h, sys/ttycom.h.
+// Kept as #define outside the anonymous enum so GCC 13 aarch64 never promotes
+// unrelated enumerators to 64-bit long int.
+#define DARWIN_D_TAPE        1
+#define DARWIN_D_DISK        2
+#define DARWIN_D_TTY         3
+#define DARWIN_TERMIOS_BYTES 72
+#define DARWIN_WINSIZE_BYTES 8
+#define DARWIN_IOCTL_FIOCLEX    UINT32_C(0x20006601)
+#define DARWIN_IOCTL_FIONCLEX   UINT32_C(0x20006602)
+#define DARWIN_IOCTL_FIODTYPE   UINT32_C(0x4004667a)
+#define DARWIN_IOCTL_FIONBIO    UINT32_C(0x8004667e)
+#define DARWIN_IOCTL_FIONREAD   UINT32_C(0x4004667f)
+#define DARWIN_IOCTL_TIOCGETA   UINT32_C(0x40487413)
+#define DARWIN_IOCTL_TIOCSETA   UINT32_C(0x80487414)
+#define DARWIN_IOCTL_TIOCSETAW  UINT32_C(0x80487415)
+#define DARWIN_IOCTL_TIOCSETAF  UINT32_C(0x80487416)
+#define DARWIN_IOCTL_TIOCGWINSZ UINT32_C(0x40087468)
+#define DARWIN_IOCTL_TIOCSPGRP  UINT32_C(0x80047476)
+#define DARWIN_IOCTL_TIOCGPGRP  UINT32_C(0x40047477)
 
 struct darwin_rlimit {
     uint64_t rlim_cur;
@@ -1722,6 +1744,179 @@ static int guest_vfs_close(struct guest_vfs *vfs, int fd) {
     struct guest_fd *g = guest_vfs_get_fd(vfs, fd);
     if (!g) return DARWIN_EBADF;
     memset(g, 0, sizeof(*g));
+    return 0;
+}
+
+static void guest_pack_darwin_termios(uint8_t out[DARWIN_TERMIOS_BYTES]) {
+    memset(out, 0, DARWIN_TERMIOS_BYTES);
+    // Standard Darwin 64-bit console termios defaults (LP64 tcflag_t/speed_t = 8B, NCCS = 20).
+    proc_put_u64(out + 0x00, UINT64_C(0x00002b02)); // c_iflag: BRKINT|ICRNL|IXON|IXANY|IMAXBEL|IUTF8
+    proc_put_u64(out + 0x08, UINT64_C(0x00000003)); // c_oflag: OPOST|ONLCR
+    proc_put_u64(out + 0x10, UINT64_C(0x00004b00)); // c_cflag: CS8|CREAD|HUPCL
+    proc_put_u64(out + 0x18, UINT64_C(0x200005cb)); // c_lflag: ECHO*|ICANON|ISIG|IEXTEN|PENDIN
+    out[0x20 + 0] = 4;    // VEOF = ^D
+    out[0x20 + 3] = 0x7f; // VERASE = DEL
+    out[0x20 + 8] = 3;    // VINTR = ^C
+    out[0x20 + 9] = 0x1c; // VQUIT = ^\ (FS)
+    out[0x20 + 16] = 1;   // VMIN
+    out[0x20 + 17] = 0;   // VTIME
+    proc_put_u64(out + 0x38, UINT64_C(9600));       // c_ispeed
+    proc_put_u64(out + 0x40, UINT64_C(9600));       // c_ospeed
+}
+
+static void guest_pack_darwin_winsize(uint8_t out[DARWIN_WINSIZE_BYTES],
+                                      uint16_t rows, uint16_t cols) {
+    memset(out, 0, DARWIN_WINSIZE_BYTES);
+    memcpy(out + 0, &rows, sizeof(rows));
+    memcpy(out + 2, &cols, sizeof(cols));
+}
+
+static int guest_vfs_ioctl(struct guest_vfs *vfs, const struct guest_proc_state *proc,
+                           int fd, uint32_t req, const uint8_t *in_data, size_t in_len,
+                           uint8_t out_data[DARWIN_TERMIOS_BYTES], size_t *out_len,
+                           bool *handled) {
+    *out_len = 0;
+    *handled = false;
+    struct guest_fd *g = vfs ? guest_vfs_get_fd(vfs, fd) : NULL;
+    bool is_stdio = (fd >= 0 && fd <= 2 && !g);
+    if (!is_stdio && !g) {
+        if (req == DARWIN_IOCTL_FIODTYPE || req == DARWIN_IOCTL_FIOCLEX ||
+            req == DARWIN_IOCTL_FIONCLEX || req == DARWIN_IOCTL_FIONBIO ||
+            req == DARWIN_IOCTL_FIONREAD || req == DARWIN_IOCTL_TIOCGETA ||
+            req == DARWIN_IOCTL_TIOCSETA || req == DARWIN_IOCTL_TIOCSETAW ||
+            req == DARWIN_IOCTL_TIOCSETAF || req == DARWIN_IOCTL_TIOCGWINSZ ||
+            req == DARWIN_IOCTL_TIOCGPGRP || req == DARWIN_IOCTL_TIOCSPGRP) {
+            *handled = true;
+            return DARWIN_EBADF;
+        }
+        return 0;
+    }
+    bool is_tty = is_stdio || (g && g->kind == GFD_DEV_CONSOLE);
+    bool is_char_nontty = (g && (g->kind == GFD_DEV_NULL || g->kind == GFD_DEV_ZERO ||
+                                 g->kind == GFD_DEV_RANDOM));
+    switch (req) {
+    case DARWIN_IOCTL_FIODTYPE:
+        *handled = true;
+        if (is_tty) {
+            proc_put_u32(out_data, DARWIN_D_TTY);
+            *out_len = 4;
+            return 0;
+        }
+        if (is_char_nontty) {
+            proc_put_u32(out_data, 0u);
+            *out_len = 4;
+            return 0;
+        }
+        return DARWIN_ENOTTY;
+    case DARWIN_IOCTL_TIOCGETA:
+        *handled = true;
+        if (!is_tty) return DARWIN_ENOTTY;
+        guest_pack_darwin_termios(out_data);
+        *out_len = DARWIN_TERMIOS_BYTES;
+        return 0;
+    case DARWIN_IOCTL_TIOCGWINSZ:
+        *handled = true;
+        if (!is_tty) return DARWIN_ENOTTY;
+        guest_pack_darwin_winsize(out_data, 24u, 80u);
+        *out_len = DARWIN_WINSIZE_BYTES;
+        return 0;
+    case DARWIN_IOCTL_TIOCGPGRP:
+        *handled = true;
+        if (!is_tty) return DARWIN_ENOTTY;
+        proc_put_u32(out_data, proc ? proc->pgid : 1u);
+        *out_len = 4;
+        return 0;
+    case DARWIN_IOCTL_TIOCSETA:
+    case DARWIN_IOCTL_TIOCSETAW:
+    case DARWIN_IOCTL_TIOCSETAF:
+    case DARWIN_IOCTL_TIOCSPGRP:
+        *handled = true;
+        return is_tty ? 0 : DARWIN_ENOTTY;
+    case DARWIN_IOCTL_FIOCLEX:
+        *handled = true;
+        if (g) g->fd_flags |= DARWIN_FD_CLOEXEC;
+        return 0;
+    case DARWIN_IOCTL_FIONCLEX:
+        *handled = true;
+        if (g) g->fd_flags &= ~DARWIN_FD_CLOEXEC;
+        return 0;
+    case DARWIN_IOCTL_FIONBIO:
+        *handled = true;
+        if (!in_data || in_len < 4) return DARWIN_EINVAL;
+        if (g) {
+            if (proc_get_u32(in_data)) g->open_flags |= DARWIN_O_NONBLOCK;
+            else g->open_flags &= ~DARWIN_O_NONBLOCK;
+        }
+        return 0;
+    case DARWIN_IOCTL_FIONREAD: {
+        *handled = true;
+        uint32_t avail = 0;
+        if (g && g->kind == GFD_REG && g->offset >= 0 && (uint64_t)g->offset < g->size) {
+            uint64_t rem = g->size - (uint64_t)g->offset;
+            avail = rem > INT32_MAX ? (uint32_t)INT32_MAX : (uint32_t)rem;
+        }
+        proc_put_u32(out_data, avail);
+        *out_len = 4;
+        return 0;
+    }
+    default:
+        return 0;
+    }
+}
+
+static int guest_vfs_dup(struct guest_vfs *vfs, int oldfd, int *out_fd) {
+    if (!vfs || !out_fd) return DARWIN_EINVAL;
+    struct guest_fd *g = guest_vfs_get_fd(vfs, oldfd);
+    if (!g) {
+        if (oldfd >= 0 && oldfd <= 2) {
+            int fd = guest_vfs_alloc_fd(vfs, DARWIN_VFS_FD_BASE);
+            if (fd < 0) return DARWIN_EMFILE;
+            struct guest_fd *dst = &vfs->fds[fd - DARWIN_VFS_FD_BASE];
+            memset(dst, 0, sizeof(*dst));
+            dst->in_use = true;
+            dst->kind = GFD_DEV_CONSOLE;
+            dst->open_flags = DARWIN_O_RDWR;
+            memcpy(dst->path, "/dev/console", 13);
+            const struct synth_vfs_entry *c = guest_vfs_find_synth("/dev/console");
+            if (c) guest_vfs_pack_synth_stat(c, dst->stat);
+            *out_fd = fd;
+            return 0;
+        }
+        return DARWIN_EBADF;
+    }
+    int fd = guest_vfs_alloc_fd(vfs, DARWIN_VFS_FD_BASE);
+    if (fd < 0) return DARWIN_EMFILE;
+    vfs->fds[fd - DARWIN_VFS_FD_BASE] = *g;
+    vfs->fds[fd - DARWIN_VFS_FD_BASE].fd_flags = 0;
+    *out_fd = fd;
+    return 0;
+}
+
+static int guest_vfs_dup2(struct guest_vfs *vfs, int oldfd, int newfd) {
+    if (!vfs) return DARWIN_EINVAL;
+    if (newfd < 0 || newfd >= DARWIN_VFS_FD_BASE + DARWIN_VFS_FD_MAX)
+        return DARWIN_EBADF;
+    struct guest_fd *g = guest_vfs_get_fd(vfs, oldfd);
+    bool old_stdio = (oldfd >= 0 && oldfd <= 2 && !g);
+    if (!g && !old_stdio) return DARWIN_EBADF;
+    if (oldfd == newfd) return 0;
+    if (newfd < DARWIN_VFS_FD_BASE) {
+        // stdio slots (0..2) remain virtual console streams in this probe.
+        return 0;
+    }
+    struct guest_fd *dst = &vfs->fds[newfd - DARWIN_VFS_FD_BASE];
+    if (old_stdio) {
+        memset(dst, 0, sizeof(*dst));
+        dst->in_use = true;
+        dst->kind = GFD_DEV_CONSOLE;
+        dst->open_flags = DARWIN_O_RDWR;
+        memcpy(dst->path, "/dev/console", 13);
+        const struct synth_vfs_entry *c = guest_vfs_find_synth("/dev/console");
+        if (c) guest_vfs_pack_synth_stat(c, dst->stat);
+    } else {
+        *dst = *g;
+        dst->fd_flags = 0;
+    }
     return 0;
 }
 
@@ -3911,7 +4106,7 @@ struct trap_counts {
     unsigned getpid, getppid, getuid, geteuid, getgid, getegid, sigprocmask;
     unsigned issetugid, bsdthread_register, thread_selfid, csops, sysctl, sysctl_miss, getentropy;
     unsigned vfs_stat, vfs_open, vfs_read, vfs_close, vfs_fcntl, vfs_dir, vfs_attr, vfs_miss;
-    unsigned mac_syscall, sigaction, rlimit, statfs, kqueue, proc_info, misc_bsd;
+    unsigned mac_syscall, sigaction, rlimit, statfs, kqueue, proc_info, ioctl, misc_bsd;
     unsigned shared_region, reply_ports_issued, excl_runs, linear_blocks, total;
 };
 
@@ -4159,6 +4354,17 @@ static uint64_t darwin_monotonic_ticks(void) {
     return (uint64_t)now.tv_sec * D10AP_TIMEBASE_HZ + (uint64_t)now.tv_nsec * 24 / 1000;
 }
 
+static void guest_console_emit(int fd, const uint8_t *buf, size_t len) {
+    printf("Guest console (fd=%d): ", fd);
+    for (size_t i = 0; i < len; ++i) {
+        uint8_t ch = buf[i];
+        if (ch == '\n' && i + 1 == len) continue;
+        putchar(ch == '\n' || ch == '\t' || (ch >= 32 && ch < 127) ? (int)ch : '.');
+    }
+    putchar('\n');
+    fflush(stdout);
+}
+
 static void log_trap_action(unsigned count, const char *region, uint64_t off, const char *fmt,
                             const char *detail) {
     if (count <= 16)
@@ -4175,7 +4381,7 @@ static void print_trap_summary(const struct trap_counts *c) {
            "pid=%u/%u uid=%u/%u gid=%u/%u sigprocmask=%u issetugid=%u bsdthread_reg=%u thread_selfid=%u csops=%u "
            "sysctl=%u (miss=%u) getentropy=%u shared_region=%u "
            "vfs=%u/%u/%u/%u/%u/%u/%u (miss=%u) "
-           "mac=%u sigact=%u rlim=%u statfs=%u kq=%u pinfo=%u misc=%u "
+           "mac=%u sigact=%u rlim=%u statfs=%u kq=%u pinfo=%u ioctl=%u misc=%u "
            "excl=%u linear=%u\n",
            c->total, c->task_self, c->reply_port, c->host_self, c->thread_self,
            c->port_alloc, c->port_mod, c->port_dealloc, c->mach_msg, c->sem_signal,
@@ -4189,7 +4395,7 @@ static void print_trap_summary(const struct trap_counts *c) {
            c->vfs_stat, c->vfs_open, c->vfs_read, c->vfs_close, c->vfs_fcntl,
            c->vfs_dir, c->vfs_attr, c->vfs_miss,
            c->mac_syscall, c->sigaction, c->rlimit, c->statfs, c->kqueue,
-           c->proc_info, c->misc_bsd,
+           c->proc_info, c->ioctl, c->misc_bsd,
            c->excl_runs, c->linear_blocks);
 }
 
@@ -4603,12 +4809,12 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
     }
     case 4:
     case 397: {
-        if (!opts->vfs) return false;
         int fd = (int)(int32_t)call.args[0];
         uint64_t src = call.args[1], len = call.args[2];
-        struct guest_fd *g = guest_vfs_get_fd(opts->vfs, fd);
+        struct guest_fd *g = opts->vfs ? guest_vfs_get_fd(opts->vfs, fd) : NULL;
         bool is_console = (g && g->kind == GFD_DEV_CONSOLE) || (!g && (fd == 1 || fd == 2));
         if (!g && !is_console) {
+            if (!opts->vfs) return false;
             reply_bsd(child, r, DARWIN_EBADF, 0, 0);
             return true;
         }
@@ -4621,21 +4827,99 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
                 reply_bsd(child, r, DARWIN_EINVAL, 0, 0);
                 return true;
             }
-            uint8_t buf[512];
+            uint8_t buf[1024];
             size_t shown = len < sizeof(buf) ? (size_t)len : sizeof(buf);
             if (shown && !guest_copyin(child, opts, dyld, src, buf, shown)) {
                 reply_bsd(child, r, DARWIN_EFAULT, 0, 0);
                 return true;
             }
-            printf("Guest console (fd=%d): ", fd);
-            for (size_t i = 0; i < shown; ++i)
-                putchar(buf[i] >= 32 && buf[i] < 127 ? buf[i] : '.');
-            if (len > shown) printf("... (+%" PRIu64 " bytes)", len - shown);
-            putchar('\n');
+            guest_console_emit(fd, buf, shown);
+            if (len > shown) {
+                printf("  ... (+%" PRIu64 " console bytes)\n", len - shown);
+                fflush(stdout);
+            }
             reply_bsd(child, r, 0, len, 0);
             return true;
         }
         reply_bsd(child, r, DARWIN_EROFS, 0, 0);
+        return true;
+    }
+    case 12: {
+        if (!opts->vfs) return false;
+        uint64_t path_ptr = call.args[0];
+        char path[DARWIN_VFS_MAX_PATH + 1] = {0}, resolved[DARWIN_VFS_MAX_PATH + 1] = {0};
+        uint8_t st[STAT_BYTES] = {0};
+        int err = guest_copy_cstr(child, opts, dyld, path_ptr, path, sizeof(path));
+        if (!err) err = guest_vfs_resolve(opts->vfs, path, true, resolved, st);
+        if (!err && (vfs_u16(st + 4) & 0170000) != 0040000) err = DARWIN_ENOTDIR;
+        if (!err) memcpy(opts->vfs->cwd, resolved, strlen(resolved) + 1);
+        ++counts->misc_bsd;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "\"%.120s\" err=%d",
+                 err == DARWIN_EFAULT ? "<efault>" : path, err);
+        log_trap_action(counts->misc_bsd, region, off, "chdir", detail);
+        return true;
+    }
+    case 13: {
+        if (!opts->vfs) return false;
+        int fd = (int)(int32_t)call.args[0];
+        struct guest_fd *g = guest_vfs_get_fd(opts->vfs, fd);
+        int err = !g ? DARWIN_EBADF : (g->kind != GFD_DIR ? DARWIN_ENOTDIR : 0);
+        if (!err) memcpy(opts->vfs->cwd, g->path, strlen(g->path) + 1);
+        ++counts->misc_bsd;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "fd=%d err=%d", fd, err);
+        log_trap_action(counts->misc_bsd, region, off, "fchdir", detail);
+        return true;
+    }
+    case 41: {
+        if (!opts->vfs) return false;
+        int oldfd = (int)(int32_t)call.args[0];
+        int new_fd = -1;
+        int err = guest_vfs_dup(opts->vfs, oldfd, &new_fd);
+        ++counts->vfs_fcntl;
+        reply_bsd(child, r, err, err ? 0 : (uint64_t)new_fd, 0);
+        snprintf(detail, sizeof(detail), "old=%d new=%d err=%d", oldfd, new_fd, err);
+        log_trap_action(counts->vfs_fcntl, region, off, "dup", detail);
+        return true;
+    }
+    case 54: {
+        int fd = (int)(int32_t)call.args[0];
+        uint32_t req = (uint32_t)call.args[1];
+        uint64_t arg = call.args[2];
+        uint8_t in_buf[DARWIN_TERMIOS_BYTES] = {0};
+        uint8_t out_buf[DARWIN_TERMIOS_BYTES] = {0};
+        size_t in_len = 0, out_len = 0;
+        if (req == DARWIN_IOCTL_FIONBIO || req == DARWIN_IOCTL_TIOCSPGRP) {
+            if (!guest_copyin(child, opts, dyld, arg, in_buf, 4)) {
+                ++counts->ioctl;
+                reply_bsd(child, r, DARWIN_EFAULT, 0, 0);
+                snprintf(detail, sizeof(detail), "fd=%d req=%#x EFAULT", fd, req);
+                log_trap_action(counts->ioctl, region, off, "ioctl", detail);
+                return true;
+            }
+            in_len = 4;
+        } else if (req == DARWIN_IOCTL_TIOCSETA || req == DARWIN_IOCTL_TIOCSETAW ||
+                   req == DARWIN_IOCTL_TIOCSETAF) {
+            if (!guest_copyin(child, opts, dyld, arg, in_buf, DARWIN_TERMIOS_BYTES)) {
+                ++counts->ioctl;
+                reply_bsd(child, r, DARWIN_EFAULT, 0, 0);
+                snprintf(detail, sizeof(detail), "fd=%d req=%#x EFAULT", fd, req);
+                log_trap_action(counts->ioctl, region, off, "ioctl", detail);
+                return true;
+            }
+            in_len = DARWIN_TERMIOS_BYTES;
+        }
+        bool handled = false;
+        int err = guest_vfs_ioctl(opts->vfs, proc, fd, req, in_buf, in_len,
+                                  out_buf, &out_len, &handled);
+        if (!handled) return false;
+        if (!err && out_len && !guest_copyout(child, opts, dyld, arg, out_buf, out_len))
+            err = DARWIN_EFAULT;
+        ++counts->ioctl;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "fd=%d req=%#x out=%zu err=%d", fd, req, out_len, err);
+        log_trap_action(counts->ioctl, region, off, "ioctl", detail);
         return true;
     }
     case 5:
@@ -4820,13 +5104,77 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         log_trap_action(counts->misc_bsd, region, off, "setpgid", detail);
         return true;
     }
-    case 90: {
+    case 89: {
         uint64_t lim = proc->rlimits[DARWIN_RLIMIT_NOFILE].rlim_cur;
         if (lim > INT32_MAX) lim = INT32_MAX;
         ++counts->rlimit;
         reply_bsd(child, r, 0, lim, 0);
         snprintf(detail, sizeof(detail), "dtablesize=%" PRIu64, lim);
         log_trap_action(counts->rlimit, region, off, "getdtablesize", detail);
+        return true;
+    }
+    case 90: {
+        if (!opts->vfs) return false;
+        int oldfd = (int)(int32_t)call.args[0];
+        int newfd = (int)(int32_t)call.args[1];
+        int err = guest_vfs_dup2(opts->vfs, oldfd, newfd);
+        ++counts->vfs_fcntl;
+        reply_bsd(child, r, err, err ? 0 : (uint64_t)newfd, 0);
+        snprintf(detail, sizeof(detail), "old=%d new=%d err=%d", oldfd, newfd, err);
+        log_trap_action(counts->vfs_fcntl, region, off, "dup2", detail);
+        return true;
+    }
+    case 121:
+    case 412: {
+        int fd = (int)(int32_t)call.args[0];
+        uint64_t iov_ptr = call.args[1];
+        int32_t iovcnt = (int32_t)call.args[2];
+        if (iovcnt < 0 || iovcnt > 16) {
+            reply_bsd(child, r, DARWIN_EINVAL, 0, 0);
+            return true;
+        }
+        struct guest_fd *g = opts->vfs ? guest_vfs_get_fd(opts->vfs, fd) : NULL;
+        bool is_console = (g && g->kind == GFD_DEV_CONSOLE) || (!g && (fd == 1 || fd == 2));
+        bool is_sink = (g && (g->kind == GFD_DEV_NULL || g->kind == GFD_DEV_ZERO));
+        if (!is_console && !is_sink) {
+            reply_bsd(child, r, g ? DARWIN_EROFS : DARWIN_EBADF, 0, 0);
+            return true;
+        }
+        uint8_t combined[1024];
+        size_t combined_len = 0;
+        uint64_t total = 0;
+        int err = 0;
+        for (int32_t i = 0; i < iovcnt; ++i) {
+            uint8_t iov[16];
+            if (!guest_copyin(child, opts, dyld, iov_ptr + (uint64_t)i * 16u, iov, sizeof(iov))) {
+                err = DARWIN_EFAULT;
+                break;
+            }
+            uint64_t base = proc_get_u64(iov + 0);
+            uint64_t len = proc_get_u64(iov + 8);
+            if (len > 4096 || total + len > 4096) {
+                err = DARWIN_EINVAL;
+                break;
+            }
+            if (is_console && len && combined_len < sizeof(combined)) {
+                size_t take = len < sizeof(combined) - combined_len
+                                  ? (size_t)len : sizeof(combined) - combined_len;
+                if (!guest_copyin(child, opts, dyld, base, combined + combined_len, take)) {
+                    err = DARWIN_EFAULT;
+                    break;
+                }
+                combined_len += take;
+            }
+            total += len;
+        }
+        if (!err && is_console && combined_len) {
+            guest_console_emit(fd, combined, combined_len);
+            if (total > combined_len) {
+                printf("  ... (+%" PRIu64 " console bytes)\n", total - combined_len);
+                fflush(stdout);
+            }
+        }
+        reply_bsd(child, r, err, err ? 0 : total, 0);
         return true;
     }
     case 117: {
@@ -5382,7 +5730,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         log_trap_action(counts->gettimeofday, region, off, "gettimeofday", detail);
         return true;
     }
-    case 169: {
+    case 169:
+    case 170: {
         int32_t pid = (int32_t)call.args[0];
         uint32_t ops = (uint32_t)call.args[1];
         uint64_t dst = call.args[2], size = call.args[3];
@@ -5392,7 +5741,8 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
                           ? 0 : DARWIN_EFAULT;
             reply_bsd(child, r, err, 0, 0);
             ++counts->csops;
-            snprintf(detail, sizeof(detail), "CS_OPS_STATUS flags=%#x err=%d", flags, err);
+            snprintf(detail, sizeof(detail), "%s CS_OPS_STATUS flags=%#x err=%d",
+                     call.num == 170 ? "csops_audittoken" : "csops", flags, err);
             log_trap_action(counts->csops, region, off, "csops", detail);
             return true;
         }

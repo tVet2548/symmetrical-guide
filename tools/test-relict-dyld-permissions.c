@@ -1431,7 +1431,83 @@ static void check_launchd_bsd_mac_wave(void) {
     if (!vmm || vmm->int_val != 0 || !pmem || pmem->int_val != 0)
         fail("new sysctl entries mismatch");
 
-    puts("PASS: launchd BSD/MAC wave (__mac_syscall/sigaction/rlimit/statfs64/proc_info/kqueue/memorystatus)");
+    // ioctl: FIODTYPE (0x4004667a -> D_TTY=3), TIOCGETA (72B), TIOCGWINSZ (8B),
+    // TIOCGPGRP, TIOCSETA/TIOCSPGRP, FIOCLEX/FIONCLEX, FIONBIO, FIONREAD, and ENOTTY on reg files.
+    uint8_t io_out[DARWIN_TERMIOS_BYTES] = {0}, io_in[DARWIN_TERMIOS_BYTES] = {0};
+    size_t io_len = 0;
+    bool handled = false;
+    if (guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_FIODTYPE, NULL, 0,
+                        io_out, &io_len, &handled) != 0 ||
+        !handled || io_len != 4 || proc_get_u32(io_out) != DARWIN_D_TTY)
+        fail("ioctl(1, FIODTYPE) did not return D_TTY=3");
+    if (guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_TIOCGETA, NULL, 0,
+                        io_out, &io_len, &handled) != 0 ||
+        !handled || io_len != 72 ||
+        proc_get_u64(io_out + 0x38) != 9600u ||
+        proc_get_u64(io_out + 0x40) != 9600u)
+        fail("ioctl(1, TIOCGETA) 72-byte termios layout mismatch");
+    if (guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_TIOCGWINSZ, NULL, 0,
+                        io_out, &io_len, &handled) != 0 ||
+        !handled || io_len != 8 ||
+        vfs_u16(io_out + 0) != 24u || vfs_u16(io_out + 2) != 80u)
+        fail("ioctl(1, TIOCGWINSZ) layout mismatch");
+    if (guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_TIOCGPGRP, NULL, 0,
+                        io_out, &io_len, &handled) != 0 ||
+        !handled || io_len != 4 || proc_get_u32(io_out) != 1u)
+        fail("ioctl(1, TIOCGPGRP) mismatch");
+    if (guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_TIOCSETA, io_in, 72,
+                        io_out, &io_len, &handled) != 0 || !handled)
+        fail("ioctl(1, TIOCSETA) failed");
+    // Open a synthetic regular-like fd in slot 0 and verify ENOTTY + FIONREAD/FIOCLEX/FIONBIO.
+    struct guest_fd *rf = &vfs.fds[0];
+    memset(rf, 0, sizeof(*rf));
+    rf->in_use = true;
+    rf->kind = GFD_REG;
+    rf->size = 572;
+    rf->offset = 100;
+    int reg_fd = DARWIN_VFS_FD_BASE;
+    if (guest_vfs_ioctl(&vfs, &ps, reg_fd, DARWIN_IOCTL_FIODTYPE, NULL, 0,
+                        io_out, &io_len, &handled) != DARWIN_ENOTTY || !handled ||
+        guest_vfs_ioctl(&vfs, &ps, reg_fd, DARWIN_IOCTL_TIOCGETA, NULL, 0,
+                        io_out, &io_len, &handled) != DARWIN_ENOTTY || !handled ||
+        guest_vfs_ioctl(&vfs, &ps, reg_fd, DARWIN_IOCTL_TIOCGWINSZ, NULL, 0,
+                        io_out, &io_len, &handled) != DARWIN_ENOTTY || !handled ||
+        guest_vfs_ioctl(&vfs, &ps, reg_fd, DARWIN_IOCTL_TIOCGPGRP, NULL, 0,
+                        io_out, &io_len, &handled) != DARWIN_ENOTTY || !handled)
+        fail("ioctl on regular file must return ENOTTY (25)");
+    if (guest_vfs_ioctl(&vfs, &ps, reg_fd, DARWIN_IOCTL_FIONREAD, NULL, 0,
+                        io_out, &io_len, &handled) != 0 ||
+        !handled || io_len != 4 || proc_get_u32(io_out) != 472u)
+        fail("ioctl FIONREAD remaining bytes mismatch");
+    if (guest_vfs_ioctl(&vfs, &ps, reg_fd, DARWIN_IOCTL_FIOCLEX, NULL, 0,
+                        io_out, &io_len, &handled) != 0 ||
+        !(rf->fd_flags & DARWIN_FD_CLOEXEC) ||
+        guest_vfs_ioctl(&vfs, &ps, reg_fd, DARWIN_IOCTL_FIONCLEX, NULL, 0,
+                        io_out, &io_len, &handled) != 0 ||
+        (rf->fd_flags & DARWIN_FD_CLOEXEC))
+        fail("ioctl FIOCLEX/FIONCLEX mismatch");
+    proc_put_u32(io_in, 1u);
+    if (guest_vfs_ioctl(&vfs, &ps, reg_fd, DARWIN_IOCTL_FIONBIO, io_in, 4,
+                        io_out, &io_len, &handled) != 0 ||
+        !(rf->open_flags & DARWIN_O_NONBLOCK))
+        fail("ioctl FIONBIO mismatch");
+    if (guest_vfs_ioctl(&vfs, &ps, 99, DARWIN_IOCTL_FIODTYPE, NULL, 0,
+                        io_out, &io_len, &handled) != DARWIN_EBADF || !handled)
+        fail("ioctl on invalid fd must return EBADF");
+    guest_vfs_ioctl(&vfs, &ps, 1, UINT32_C(0xdeadbeef), NULL, 0, io_out, &io_len, &handled);
+    if (handled) fail("unknown ioctl must stay unhandled");
+    // dup / dup2 round-trip.
+    int dup_fd = -1;
+    if (guest_vfs_dup(&vfs, 1, &dup_fd) != 0 || dup_fd < DARWIN_VFS_FD_BASE ||
+        guest_vfs_get_fd(&vfs, dup_fd)->kind != GFD_DEV_CONSOLE ||
+        guest_vfs_dup2(&vfs, reg_fd, DARWIN_VFS_FD_BASE + 5) != 0 ||
+        guest_vfs_get_fd(&vfs, DARWIN_VFS_FD_BASE + 5)->kind != GFD_REG)
+        fail("dup/dup2 failed");
+    guest_vfs_close(&vfs, reg_fd);
+    guest_vfs_close(&vfs, dup_fd);
+    guest_vfs_close(&vfs, DARWIN_VFS_FD_BASE + 5);
+
+    puts("PASS: launchd BSD/MAC wave (__mac_syscall/ioctl/dup2/sigaction/rlimit/statfs64/proc_info/kqueue/memorystatus)");
 }
 
 static int check_vfs_sock_client(int fd) {
