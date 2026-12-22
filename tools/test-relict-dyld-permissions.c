@@ -1329,21 +1329,25 @@ static void check_launchd_bsd_mac_wave(void) {
         ps.ngroups != 1u || ps.groups[0] != 0u)
         fail("guest_proc_init defaults mismatch");
 
-    // rlimit defaults, validation, and update.
+    // rlimit defaults, _RLIMIT_POSIX_FLAG (0x1000), validation, and update.
     struct darwin_rlimit lim = {0, 0};
     if (guest_rlimit_get(&ps, DARWIN_RLIMIT_NOFILE, &lim) != 0 ||
         lim.rlim_cur != 10240u || lim.rlim_max != DARWIN_RLIM_INFINITY)
         fail("RLIMIT_NOFILE default mismatch");
-    if (guest_rlimit_get(&ps, DARWIN_RLIM_NLIMITS, &lim) != DARWIN_EINVAL)
+    if (guest_rlimit_get(&ps, DARWIN_RLIMIT_POSIX_FLAG | DARWIN_RLIMIT_NOFILE, &lim) != 0 ||
+        lim.rlim_cur != 10240u || lim.rlim_max != DARWIN_RLIM_INFINITY)
+        fail("RLIMIT_NOFILE with _RLIMIT_POSIX_FLAG (0x1008) failed");
+    if (guest_rlimit_get(&ps, DARWIN_RLIM_NLIMITS, &lim) != DARWIN_EINVAL ||
+        guest_rlimit_get(&ps, DARWIN_RLIMIT_POSIX_FLAG | DARWIN_RLIM_NLIMITS, &lim) != DARWIN_EINVAL)
         fail("getrlimit OOB should fail");
     struct darwin_rlimit bad = {2000u, 1000u};
     if (guest_rlimit_set(&ps, DARWIN_RLIMIT_NOFILE, &bad) != DARWIN_EINVAL)
         fail("setrlimit cur > max should fail");
     struct darwin_rlimit ok = {4096u, 8192u};
-    if (guest_rlimit_set(&ps, DARWIN_RLIMIT_NOFILE, &ok) != 0 ||
+    if (guest_rlimit_set(&ps, DARWIN_RLIMIT_POSIX_FLAG | DARWIN_RLIMIT_NOFILE, &ok) != 0 ||
         guest_rlimit_get(&ps, DARWIN_RLIMIT_NOFILE, &lim) != 0 ||
         lim.rlim_cur != 4096u || lim.rlim_max != 8192u)
-        fail("setrlimit/getrlimit round-trip failed");
+        fail("setrlimit/getrlimit round-trip with _RLIMIT_POSIX_FLAG failed");
     if (guest_rlimit_set(&ps, DARWIN_RLIM_NLIMITS, &ok) != DARWIN_EINVAL)
         fail("setrlimit OOB should fail");
 
@@ -1431,33 +1435,54 @@ static void check_launchd_bsd_mac_wave(void) {
     if (!vmm || vmm->int_val != 0 || !pmem || pmem->int_val != 0)
         fail("new sysctl entries mismatch");
 
-    // ioctl: FIODTYPE (0x4004667a -> D_TTY=3), TIOCGETA (72B), TIOCGWINSZ (8B),
-    // TIOCGPGRP, TIOCSETA/TIOCSPGRP, FIOCLEX/FIONCLEX, FIONBIO, FIONREAD, and ENOTTY on reg files.
+    // ioctl: PID 1 implicit stdio (fd 1) must return ENOTTY so launchd's
+    // isatty(STDOUT_FILENO) check passes; explicit /dev/console and non-PID-1
+    // stdio return FIODTYPE -> D_TTY=3, TIOCGETA (72B), TIOCGWINSZ (8B), TIOCGPGRP.
     uint8_t io_out[DARWIN_TERMIOS_BYTES] = {0}, io_in[DARWIN_TERMIOS_BYTES] = {0};
     size_t io_len = 0;
     bool handled = false;
     if (guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_FIODTYPE, NULL, 0,
+                        io_out, &io_len, &handled) != DARWIN_ENOTTY || !handled ||
+        guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_TIOCGETA, NULL, 0,
+                        io_out, &io_len, &handled) != DARWIN_ENOTTY || !handled ||
+        guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_TIOCGWINSZ, NULL, 0,
+                        io_out, &io_len, &handled) != DARWIN_ENOTTY || !handled ||
+        guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_TIOCGPGRP, NULL, 0,
+                        io_out, &io_len, &handled) != DARWIN_ENOTTY || !handled)
+        fail("PID 1 implicit stdio ioctl must return ENOTTY");
+    struct guest_proc_state child_ps;
+    guest_proc_init(&child_ps, 2u, 1700000000ULL, 0ULL);
+    if (guest_vfs_ioctl(&vfs, &child_ps, 1, DARWIN_IOCTL_FIODTYPE, NULL, 0,
                         io_out, &io_len, &handled) != 0 ||
         !handled || io_len != 4 || proc_get_u32(io_out) != DARWIN_D_TTY)
-        fail("ioctl(1, FIODTYPE) did not return D_TTY=3");
-    if (guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_TIOCGETA, NULL, 0,
+        fail("non-PID-1 ioctl(1, FIODTYPE) did not return D_TTY=3");
+    int con_fd = -1;
+    if (guest_vfs_dup(&vfs, 1, &con_fd) != 0 || con_fd < DARWIN_VFS_FD_BASE ||
+        guest_vfs_get_fd(&vfs, con_fd)->kind != GFD_DEV_CONSOLE)
+        fail("explicit /dev/console dup failed");
+    if (guest_vfs_ioctl(&vfs, &ps, con_fd, DARWIN_IOCTL_FIODTYPE, NULL, 0,
+                        io_out, &io_len, &handled) != 0 ||
+        !handled || io_len != 4 || proc_get_u32(io_out) != DARWIN_D_TTY)
+        fail("ioctl(/dev/console, FIODTYPE) did not return D_TTY=3");
+    if (guest_vfs_ioctl(&vfs, &ps, con_fd, DARWIN_IOCTL_TIOCGETA, NULL, 0,
                         io_out, &io_len, &handled) != 0 ||
         !handled || io_len != 72 ||
         proc_get_u64(io_out + 0x38) != 9600u ||
         proc_get_u64(io_out + 0x40) != 9600u)
-        fail("ioctl(1, TIOCGETA) 72-byte termios layout mismatch");
-    if (guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_TIOCGWINSZ, NULL, 0,
+        fail("ioctl(/dev/console, TIOCGETA) 72-byte termios layout mismatch");
+    if (guest_vfs_ioctl(&vfs, &ps, con_fd, DARWIN_IOCTL_TIOCGWINSZ, NULL, 0,
                         io_out, &io_len, &handled) != 0 ||
         !handled || io_len != 8 ||
         vfs_u16(io_out + 0) != 24u || vfs_u16(io_out + 2) != 80u)
-        fail("ioctl(1, TIOCGWINSZ) layout mismatch");
-    if (guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_TIOCGPGRP, NULL, 0,
+        fail("ioctl(/dev/console, TIOCGWINSZ) layout mismatch");
+    if (guest_vfs_ioctl(&vfs, &ps, con_fd, DARWIN_IOCTL_TIOCGPGRP, NULL, 0,
                         io_out, &io_len, &handled) != 0 ||
         !handled || io_len != 4 || proc_get_u32(io_out) != 1u)
-        fail("ioctl(1, TIOCGPGRP) mismatch");
-    if (guest_vfs_ioctl(&vfs, &ps, 1, DARWIN_IOCTL_TIOCSETA, io_in, 72,
+        fail("ioctl(/dev/console, TIOCGPGRP) mismatch");
+    if (guest_vfs_ioctl(&vfs, &ps, con_fd, DARWIN_IOCTL_TIOCSETA, io_in, 72,
                         io_out, &io_len, &handled) != 0 || !handled)
-        fail("ioctl(1, TIOCSETA) failed");
+        fail("ioctl(/dev/console, TIOCSETA) failed");
+    guest_vfs_close(&vfs, con_fd);
     // Open a synthetic regular-like fd in slot 0 and verify ENOTTY + FIONREAD/FIOCLEX/FIONBIO.
     struct guest_fd *rf = &vfs.fds[0];
     memset(rf, 0, sizeof(*rf));

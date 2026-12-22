@@ -1036,6 +1036,7 @@ static int guest_sigprocmask_apply(uint32_t *cur_mask, int how, bool has_new,
 }
 
 #define DARWIN_RLIM_INFINITY UINT64_C(0x7fffffffffffffff)
+#define DARWIN_RLIMIT_POSIX_FLAG UINT32_C(0x1000)
 #define DARWIN_NODEV UINT32_C(0xffffffff)
 
 // XNU 4570.71.2 bsd/sys/conf.h, sys/filio.h, sys/ttycom.h.
@@ -1072,6 +1073,7 @@ struct darwin_sigaction {
 };
 
 struct guest_proc_state {
+    uint32_t pid;
     uint32_t umask;
     uint32_t pgid;
     uint32_t sid;
@@ -1101,6 +1103,7 @@ static uint64_t proc_get_u64(const uint8_t *p) {
 static void guest_proc_init(struct guest_proc_state *ps, unsigned pid,
                             uint64_t start_sec, uint64_t start_usec) {
     memset(ps, 0, sizeof(*ps));
+    ps->pid = pid;
     ps->umask = 0022u;
     ps->pgid = pid;
     ps->sid = pid;
@@ -1143,19 +1146,23 @@ static int guest_sigaction_apply(struct guest_proc_state *ps, int signum,
 
 static int guest_rlimit_get(const struct guest_proc_state *ps, uint32_t which,
                             struct darwin_rlimit *out) {
-    if (!ps || !out || which >= DARWIN_RLIM_NLIMITS) return DARWIN_EINVAL;
-    *out = ps->rlimits[which];
+    // XNU 4570 bsd/sys/resource.h: _RLIMIT_POSIX_FLAG (0x1000) modifies limit
+    // validation semantics without changing the underlying resource index.
+    uint32_t idx = which & ~DARWIN_RLIMIT_POSIX_FLAG;
+    if (!ps || !out || idx >= DARWIN_RLIM_NLIMITS) return DARWIN_EINVAL;
+    *out = ps->rlimits[idx];
     return 0;
 }
 
 static int guest_rlimit_set(struct guest_proc_state *ps, uint32_t which,
                             const struct darwin_rlimit *in) {
-    if (!ps || !in || which >= DARWIN_RLIM_NLIMITS) return DARWIN_EINVAL;
+    uint32_t idx = which & ~DARWIN_RLIMIT_POSIX_FLAG;
+    if (!ps || !in || idx >= DARWIN_RLIM_NLIMITS) return DARWIN_EINVAL;
     uint64_t cur = in->rlim_cur > DARWIN_RLIM_INFINITY ? DARWIN_RLIM_INFINITY : in->rlim_cur;
     uint64_t max = in->rlim_max > DARWIN_RLIM_INFINITY ? DARWIN_RLIM_INFINITY : in->rlim_max;
     if (cur > max) return DARWIN_EINVAL;
-    ps->rlimits[which].rlim_cur = cur;
-    ps->rlimits[which].rlim_max = max;
+    ps->rlimits[idx].rlim_cur = cur;
+    ps->rlimits[idx].rlim_max = max;
     return 0;
 }
 
@@ -1791,7 +1798,13 @@ static int guest_vfs_ioctl(struct guest_vfs *vfs, const struct guest_proc_state 
         }
         return 0;
     }
-    bool is_tty = is_stdio || (g && g->kind == GFD_DEV_CONSOLE);
+    // XNU spawns PID 1 (launchd) without an interactive terminal on fd 0..2;
+    // launchd checks isatty(STDOUT_FILENO) via FIODTYPE and exits EX_CONFIG (78)
+    // with "launchd cannot be run directly." if it sees D_TTY. Explicit
+    // open("/dev/console") fds still report D_TTY=3, and write/write_nocancel
+    // on fd 1/2 continue to forward boot output to the host console.
+    bool is_pid1 = (proc && proc->pid == 1u);
+    bool is_tty = (g && g->kind == GFD_DEV_CONSOLE) || (is_stdio && !is_pid1);
     bool is_char_nontty = (g && (g->kind == GFD_DEV_NULL || g->kind == GFD_DEV_ZERO ||
                                  g->kind == GFD_DEV_RANDOM));
     switch (req) {
@@ -5221,7 +5234,7 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
             err = DARWIN_EFAULT;
         ++counts->rlimit;
         reply_bsd(child, r, err, 0, 0);
-        snprintf(detail, sizeof(detail), "which=%u cur=%" PRIu64 " max=%" PRIu64 " err=%d",
+        snprintf(detail, sizeof(detail), "which=%#x cur=%" PRIu64 " max=%" PRIu64 " err=%d",
                  which, lim.rlim_cur, lim.rlim_max, err);
         log_trap_action(counts->rlimit, region, off, "getrlimit", detail);
         return true;
@@ -5235,7 +5248,7 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
                       : DARWIN_EFAULT;
         ++counts->rlimit;
         reply_bsd(child, r, err, 0, 0);
-        snprintf(detail, sizeof(detail), "which=%u cur=%" PRIu64 " max=%" PRIu64 " err=%d",
+        snprintf(detail, sizeof(detail), "which=%#x cur=%" PRIu64 " max=%" PRIu64 " err=%d",
                  which, lim.rlim_cur, lim.rlim_max, err);
         log_trap_action(counts->rlimit, region, off, "setrlimit", detail);
         return true;
@@ -6325,6 +6338,22 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                             continue;
                         }
                     }
+                }
+                if (opts->allow_exec && (int32_t)r.regs[16] == 1) {
+                    int exit_status = (int)(int32_t)r.regs[0];
+                    uintptr_t exit_base = 0;
+                    const char *exit_region = exec_region_name(r.pc - 4, 4, dyld, exec_cache,
+                                                               exec_main, opts->target, &exit_base);
+                    printf("%s+%#" PRIx64 ": exit(%d)\n",
+                           exit_region ? exit_region : "unknown",
+                           (uint64_t)(exit_region ? (r.pc - 4 - exit_base) : 0),
+                           exit_status);
+                    printf("Guest exit: status=%d\n", exit_status);
+                    ++counts.misc_bsd;
+                    ++counts.total;
+                    print_trap_summary(&counts);
+                    fflush(stdout);
+                    return true;
                 }
                 if (opts->allow_exec &&
                     dispatch_allow_exec_trap(child, dyld, opts, &r, &thread, &proc, reply_port,
