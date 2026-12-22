@@ -4827,13 +4827,13 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
                 reply_bsd(child, r, DARWIN_EINVAL, 0, 0);
                 return true;
             }
-            uint8_t buf[1024];
+            uint8_t buf[1024] = {0};
             size_t shown = len < sizeof(buf) ? (size_t)len : sizeof(buf);
             if (shown && !guest_copyin(child, opts, dyld, src, buf, shown)) {
                 reply_bsd(child, r, DARWIN_EFAULT, 0, 0);
                 return true;
             }
-            guest_console_emit(fd, buf, shown);
+            if (shown) guest_console_emit(fd, buf, shown);
             if (len > shown) {
                 printf("  ... (+%" PRIu64 " console bytes)\n", len - shown);
                 fflush(stdout);
@@ -5140,12 +5140,12 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
             reply_bsd(child, r, g ? DARWIN_EROFS : DARWIN_EBADF, 0, 0);
             return true;
         }
-        uint8_t combined[1024];
+        uint8_t combined[1024] = {0};
         size_t combined_len = 0;
         uint64_t total = 0;
         int err = 0;
         for (int32_t i = 0; i < iovcnt; ++i) {
-            uint8_t iov[16];
+            uint8_t iov[16] = {0};
             if (!guest_copyin(child, opts, dyld, iov_ptr + (uint64_t)i * 16u, iov, sizeof(iov))) {
                 err = DARWIN_EFAULT;
                 break;
