@@ -256,11 +256,73 @@ static void check_exclusive_decoder(const struct image *cache) {
         !has_exit(&plan, base + 0x7c) || !has_exit(&plan, base + 0x24))
         fail("cache+0xcd804 rejoin STXR arm was not inlined cleanly");
 
+    // Exact live 15G77 cache+0x7f30fc..0x7f314c rotated LDXR..STXR loop.
+    // Initial entry (+0x00) has a CLREX exit stub (+0x14..+0x18) before the shared
+    // STXR (+0x20), and the retry LDXR (+0x28) branches backward to STXR and CLREX.
+    const uint32_t f30fc[] = {
+        0xc85f7d21, // +0x00 (0x7f30fc): ldxr x1, [x9]
+        0x925af42a, // +0x04 (0x7f3100): and  x10, x1, #mask
+        0xaa08014a, // +0x08 (0x7f3104): orr  x10, x10, x8
+        0xeb0a003f, // +0x0c (0x7f3108): cmp  x1, x10
+        0x54000061, // +0x10 (0x7f310c): b.ne +0x1c
+        0xd5033f5f, // +0x14 (0x7f3110): clrex
+        0x1400000b, // +0x18 (0x7f3114): b    +0x44
+        0xaa0a03e1, // +0x1c (0x7f3118): mov  x1, x10
+        0xc80a7d21, // +0x20 (0x7f311c): stxr w10, x1, [x9]
+        0x3400010a, // +0x24 (0x7f3120): cbz  w10, +0x44
+        0xc85f7d2a, // +0x28 (0x7f3124): ldxr x10, [x9]
+        0x925af54b, // +0x2c (0x7f3128): and  x11, x10, #mask
+        0xaa080161, // +0x30 (0x7f312c): orr  x1, x11, x8
+        0xeb01015f, // +0x34 (0x7f3130): cmp  x10, x1
+        0x54ffff41, // +0x38 (0x7f3134): b.ne +0x20
+        0xaa0a03e1, // +0x3c (0x7f3138): mov  x1, x10
+        0x17fffff5, // +0x40 (0x7f313c): b    +0x14
+        0xb7280108, // +0x44 (0x7f3140): tbnz x8, #37, +0x64
+        0xd53bd068, // +0x48 (0x7f3144): mrs  x8, TPIDRRO_EL0
+        0x927df108, // +0x4c (0x7f3148): and  x8, x8, #-8
+        0xf9406d08, // +0x50 (0x7f314c): ldr  x8, [x8, #0xd8]
+    };
+    if (!decode_exclusive_sequence_window(f30fc, sizeof(f30fc) / 4, base, base, cache, 6, &plan) ||
+        plan.count != 1 || !plan.has_retry || !has_exit(&plan, base + 0x44))
+        fail("cache+0x7f30fc rotated exclusive loop failed from initial entry");
+    if (!decode_exclusive_sequence_window(f30fc, sizeof(f30fc) / 4, base, base + 0x28, cache, 6, &plan) ||
+        plan.count != 1 || !plan.has_retry || !has_exit(&plan, base + 0x44))
+        fail("cache+0x7f3124 rotated exclusive loop failed from retry entry");
+
+    // Unrelated consecutive LDXR..STXR after CLREX exit must NOT merge into the first loop.
+    const uint32_t split_two[] = {
+        0xc85f7d21, // +0x00: ldxr x1, [x9]
+        0xeb0a003f, // +0x04: cmp  x1, x10
+        0x54000061, // +0x08: b.ne +0x14
+        0xd5033f5f, // +0x0c: clrex
+        0x14000004, // +0x10: b    +0x20 (second unrelated LDXR)
+        0xc80a7d21, // +0x14: stxr w10, x1, [x9]
+        0x3400004a, // +0x18: cbz  w10, +0x20
+        0x17fffff9, // +0x1c: b    +0x00
+        0xc85f7c02, // +0x20: ldxr x2, [x0]
+        0xc80b7c02, // +0x24: stxr w11, x2, [x0]
+        0x35ffffcb, // +0x28: cbnz w11, +0x20
+        0xd65f03c0, // +0x2c: ret
+    };
+    if (!decode_exclusive_sequence_window(split_two, sizeof(split_two) / 4, base, base, cache, 6, &plan) ||
+        plan.count != 1 || !has_exit(&plan, base + 0x20))
+        fail("unrelated second LDXR was merged into first rotated loop");
+
+    // Window with LDXR + CLREX but NO STXR must be rejected.
+    const uint32_t no_stxr_cfg[] = {
+        0xc85f7d21, // +0x00: ldxr x1, [x9]
+        0xd5033f5f, // +0x04: clrex
+        0x14000001, // +0x08: b    +0x0c
+        0xd65f03c0, // +0x0c: ret
+    };
+    if (decode_exclusive_sequence_window(no_stxr_cfg, sizeof(no_stxr_cfg) / 4, base, base, cache, 6, &plan))
+        fail("CFG exclusive decoder accepted LDXR..CLREX without STXR");
+
     const uint32_t oob[] = {0x885ffc09, 0x3507ffa9, 0x88097c08, 0x35ffffa9};
     if (decode_exclusive_sequence(oob, 4, base, cache, &plan))
         fail("exclusive decoder accepted out-of-image exit");
 
-    puts("PASS: exclusive sequence decoder (loops, diamond STXR/rejoin, cache+0xcd804, CLREX/DMB/TBNZ, rejections)");
+    puts("PASS: exclusive sequence decoder (loops, diamond STXR/rejoin, rotated CFG, cache+0xcd804, cache+0x7f30fc, CLREX/DMB/TBNZ, rejections)");
 }
 
 static bool test_local_zero(void *ctx, uintptr_t addr, size_t len) {
