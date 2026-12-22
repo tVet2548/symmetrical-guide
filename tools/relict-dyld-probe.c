@@ -1174,10 +1174,14 @@ static bool guest_mac_syscall_policy_known(const char *policy) {
 }
 
 static bool guest_memorystatus_is_set_cmd(uint32_t cmd) {
-    // XNU bsd/sys/kern_memorystatus.h: SET_PRIORITY_PROPERTIES (2),
-    // SET_JETSAM_HIGH_WATER_MARK (5), SET_PROCESS_IS_MANAGED (6),
-    // SET_JETSAM_TASK_LIMIT (9), SET_PRIORITY_PROPERTIES_MULTIPLE (10),
-    // SET_PROCESS_IS_FREEZABLE (11), SET_PROCESS_IS_NONMANAGED (16).
+    // XNU 4570.71.2 bsd/sys/kern_memorystatus.h:
+    //   2  = MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES
+    //   5  = MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK
+    //   6  = MEMORYSTATUS_CMD_SET_JETSAM_TASK_LIMIT (active+inactive fatal MB limit)
+    //   9  = MEMORYSTATUS_CMD_PRIVILEGED_LISTENER_ENABLE
+    //   10 = MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES_MULTIPLE
+    //   11 = MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE
+    //   16 = MEMORYSTATUS_CMD_SET_PROCESS_IS_MANAGED
     return cmd == 2 || cmd == 5 || cmd == 6 || cmd == 9 ||
            cmd == 10 || cmd == 11 || cmd == 16;
 }
@@ -3799,6 +3803,36 @@ static void vfs_path_log_add_read(struct vfs_path_log *log, const char *path, ui
         log->entries[log->count - 1].bytes_read += bytes;
 }
 
+static bool arm64_fp_next_valid(uint64_t cur_fp, uint64_t next_fp) {
+    if (!next_fp || (next_fp & 7u) != 0 || next_fp <= cur_fp) return false;
+    return (next_fp - cur_fp) <= UINT64_C(16 * 1024 * 1024);
+}
+
+static bool guest_ascii_preview(const uint8_t *buf, size_t len, char *out, size_t out_cap) {
+    if (!buf || !len || !out || out_cap < 2) return false;
+    size_t max_copy = out_cap - 1;
+    if (len < max_copy) max_copy = len;
+    size_t n = 0;
+    bool nul_terminated = false;
+    for (size_t i = 0; i < max_copy; ++i) {
+        uint8_t c = buf[i];
+        if (c == 0) {
+            nul_terminated = true;
+            break;
+        }
+        if (c == '\n' || c == '\r' || c == '\t') {
+            out[n++] = ' ';
+        } else if (c >= 0x20 && c <= 0x7e) {
+            out[n++] = (char)c;
+        } else {
+            return false;
+        }
+    }
+    if (n < 3 || (!nul_terminated && n < 8)) return false;
+    out[n] = '\0';
+    return true;
+}
+
 #ifdef RELICT_PROBE_TEST_HELPERS
 static bool decode_exclusive_sequence(const uint32_t *insns, size_t avail,
                                       uintptr_t base_pc, const struct image *image,
@@ -3936,6 +3970,7 @@ static bool decode_stop(pid_t child, const struct image *dyld,
             fprintf(stderr, "%s+%#" PRIx64 " instruction=%08" PRIx32 "\n",
                     region, (uint64_t)(r.pc - region_base),
                     u32((const uint8_t *)(uintptr_t)r.pc));
+        *regs = r;
         return false;
     }
     if (si.si_code != 1 || si.si_arch != AUDIT_ARCH_AARCH64 || r.pc < 4)
@@ -4628,6 +4663,152 @@ static void print_trap_summary(const struct trap_counts *c) {
                        e->last_op, e->last_err, e->hits, e->path);
         }
     }
+}
+
+static void dump_exec_addr_label(FILE *out, uint64_t addr,
+                                 const struct image *dyld,
+                                 const struct image *cache,
+                                 const struct image *system_main,
+                                 const struct system_target *target) {
+    uintptr_t base = 0;
+    const char *region = (addr <= UINTPTR_MAX && !(addr & 3u))
+                             ? exec_region_name((uintptr_t)addr, 4, dyld, cache,
+                                                system_main, target, &base)
+                             : NULL;
+    if (region)
+        fprintf(out, "%#" PRIx64 " (%s+%#" PRIx64 ")",
+                addr, region, (uint64_t)(addr - base));
+    else
+        fprintf(out, "%#" PRIx64, addr);
+}
+
+static void dump_guest_mem_peek(FILE *out, pid_t child,
+                                const struct trace_options *opts,
+                                const struct image *dyld,
+                                const char *label, uint64_t addr) {
+    uint8_t mem[64] = {0};
+    if (!addr || !guest_copyin(child, opts, dyld, addr, mem, sizeof(mem))) return;
+    fprintf(out, "  [%s=%#" PRIx64 "]:", label, addr);
+    for (size_t off = 0; off < sizeof(mem); off += 8) {
+        uint64_t w = 0;
+        memcpy(&w, mem + off, sizeof(w));
+        fprintf(out, " %016" PRIx64, w);
+    }
+    fputc('\n', out);
+    char preview[65] = {0};
+    if (guest_ascii_preview(mem, sizeof(mem), preview, sizeof(preview)))
+        fprintf(out, "  [%s ascii]: \"%s\"\n", label, preview);
+}
+
+static void dump_signal_crash_context(FILE *out, pid_t child,
+                                      const struct trace_options *opts,
+                                      const struct image *dyld,
+                                      const struct image *exec_cache,
+                                      const struct image *exec_main,
+                                      const struct user_pt_regs *r,
+                                      int sig, int si_code,
+                                      const struct trap_counts *counts) {
+    if (!out || !opts || !r) return;
+    fprintf(out, "Crash context: sig=%d code=%d traps=%u steps_sstep=%u excl=%u linear=%u\n",
+            sig, si_code, counts ? counts->total : 0u,
+            counts ? counts->single_steps : 0u,
+            counts ? counts->excl_runs : 0u,
+            counts ? counts->linear_blocks : 0u);
+    fprintf(out, "  x0=%#" PRIx64 " x1=%#" PRIx64 " x2=%#" PRIx64 " x3=%#" PRIx64
+            " x4=%#" PRIx64 " x5=%#" PRIx64 " x6=%#" PRIx64 " x7=%#" PRIx64 "\n",
+            (uint64_t)r->regs[0], (uint64_t)r->regs[1],
+            (uint64_t)r->regs[2], (uint64_t)r->regs[3],
+            (uint64_t)r->regs[4], (uint64_t)r->regs[5],
+            (uint64_t)r->regs[6], (uint64_t)r->regs[7]);
+    fprintf(out, "  x8=%#" PRIx64 " x9=%#" PRIx64 " x10=%#" PRIx64 " x11=%#" PRIx64
+            " x12=%#" PRIx64 " x13=%#" PRIx64 " x14=%#" PRIx64 " x15=%#" PRIx64 "\n",
+            (uint64_t)r->regs[8], (uint64_t)r->regs[9],
+            (uint64_t)r->regs[10], (uint64_t)r->regs[11],
+            (uint64_t)r->regs[12], (uint64_t)r->regs[13],
+            (uint64_t)r->regs[14], (uint64_t)r->regs[15]);
+    fprintf(out, "  x16=%#" PRIx64 " x17=%#" PRIx64 " x18=%#" PRIx64 " x19=%#" PRIx64
+            " x20=%#" PRIx64 " x21=%#" PRIx64 " x22=%#" PRIx64 " x23=%#" PRIx64 "\n",
+            (uint64_t)r->regs[16], (uint64_t)r->regs[17],
+            (uint64_t)r->regs[18], (uint64_t)r->regs[19],
+            (uint64_t)r->regs[20], (uint64_t)r->regs[21],
+            (uint64_t)r->regs[22], (uint64_t)r->regs[23]);
+    fprintf(out, "  x24=%#" PRIx64 " x25=%#" PRIx64 " x26=%#" PRIx64 " x27=%#" PRIx64
+            " x28=%#" PRIx64 " pstate=%#" PRIx64 "\n",
+            (uint64_t)r->regs[24], (uint64_t)r->regs[25],
+            (uint64_t)r->regs[26], (uint64_t)r->regs[27],
+            (uint64_t)r->regs[28], (uint64_t)r->pstate);
+    fputs("  pc=", out);
+    dump_exec_addr_label(out, (uint64_t)r->pc, dyld, exec_cache, exec_main, opts->target);
+    fputs(" lr=", out);
+    dump_exec_addr_label(out, (uint64_t)r->regs[30], dyld, exec_cache, exec_main, opts->target);
+    fprintf(out, " fp=%#" PRIx64 " sp=%#" PRIx64 "\n",
+            (uint64_t)r->regs[29], (uint64_t)r->sp);
+
+    uintptr_t pc_base = 0;
+    const char *pc_region = !(r->pc & 3u)
+                                ? exec_region_name(r->pc, 4, dyld, exec_cache,
+                                                   exec_main, opts->target, &pc_base)
+                                : NULL;
+    const struct image *pc_img =
+        !pc_region ? NULL :
+        (pc_base == dyld->base && !strcmp(pc_region, "dyld")) ? dyld :
+        (exec_cache && pc_base == exec_cache->base) ? exec_cache : exec_main;
+    if (pc_img && pc_region) {
+        fprintf(out, "Instructions around %s+%#" PRIx64 " (16 before .. 15 after):\n",
+                pc_region, (uint64_t)(r->pc - pc_base));
+        for (int i = -16; i < 16; ++i) {
+            uint64_t insn_pc = 0;
+            if (i < 0) {
+                uint64_t delta = (uint64_t)(-i) * 4u;
+                if (r->pc >= delta) insn_pc = (uint64_t)r->pc - delta;
+            } else {
+                uint64_t delta = (uint64_t)i * 4u;
+                if (r->pc <= UINTPTR_MAX - delta) insn_pc = (uint64_t)r->pc + delta;
+            }
+            if (!insn_pc || !exec_contains(*pc_img, (uintptr_t)insn_pc, 4)) continue;
+            uint32_t op = u32((const uint8_t *)(uintptr_t)insn_pc);
+            fprintf(out, "  %s %s+%#" PRIx64 " (%#" PRIx64 "): %08" PRIx32 "\n",
+                    i == 0 ? "=>" : "  ", pc_region,
+                    (uint64_t)(insn_pc - pc_base), insn_pc, op);
+        }
+    }
+
+    fputs("Backtrace (FP chain):\n", out);
+    fputs("  #0 ", out);
+    dump_exec_addr_label(out, (uint64_t)r->pc, dyld, exec_cache, exec_main, opts->target);
+    fputc('\n', out);
+    if (r->regs[30]) {
+        fputs("  #lr ", out);
+        dump_exec_addr_label(out, (uint64_t)r->regs[30], dyld, exec_cache, exec_main, opts->target);
+        if (r->regs[30] >= 4) {
+            fputs(" [call=", out);
+            dump_exec_addr_label(out, (uint64_t)r->regs[30] - 4u, dyld, exec_cache, exec_main, opts->target);
+            fputc(']', out);
+        }
+        fputc('\n', out);
+    }
+    uint64_t fp = (uint64_t)r->regs[29];
+    for (unsigned frame = 1; frame <= 12 && fp && (fp & 7u) == 0; ++frame) {
+        uint64_t rec[2] = {0, 0};
+        if (!guest_copyin(child, opts, dyld, fp, rec, sizeof(rec))) break;
+        uint64_t next_fp = rec[0];
+        uint64_t saved_lr = rec[1];
+        fprintf(out, "  #%u fp=%#" PRIx64 " lr=", frame, fp);
+        dump_exec_addr_label(out, saved_lr, dyld, exec_cache, exec_main, opts->target);
+        if (saved_lr >= 4) {
+            fputs(" [call=", out);
+            dump_exec_addr_label(out, saved_lr - 4u, dyld, exec_cache, exec_main, opts->target);
+            fputc(']', out);
+        }
+        fputc('\n', out);
+        if (!arm64_fp_next_valid(fp, next_fp)) break;
+        fp = next_fp;
+    }
+
+    dump_guest_mem_peek(out, child, opts, dyld, "x0", (uint64_t)r->regs[0]);
+    dump_guest_mem_peek(out, child, opts, dyld, "x1", (uint64_t)r->regs[1]);
+    dump_guest_mem_peek(out, child, opts, dyld, "x2", (uint64_t)r->regs[2]);
+    dump_guest_mem_peek(out, child, opts, dyld, "sp", (uint64_t)r->sp);
 }
 
 // Linux arm64 defines user_pt_regs.regs as __u64 (unsigned long long), which
@@ -6683,6 +6864,14 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                        trap_region ? trap_region : "unknown",
                        (uint64_t)(trap_region ? (r.pc - 4 - trap_base) : 0));
                 if (opts->allow_exec) print_trap_summary(&counts);
+            } else if (WIFSTOPPED(status) && WSTOPSIG(status) != SIGSYS) {
+                siginfo_t crash_si = stop_info(child);
+                dump_signal_crash_context(stderr, child, opts, dyld, exec_cache,
+                                          exec_main, &r, WSTOPSIG(status),
+                                          crash_si.si_code, &counts);
+                if (opts->allow_exec) print_trap_summary(&counts);
+                fflush(stdout);
+                fflush(stderr);
             }
             puts("Stopped at the next guest event without a reply");
             return true;

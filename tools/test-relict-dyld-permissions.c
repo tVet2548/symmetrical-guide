@@ -1508,8 +1508,10 @@ static void check_launchd_bsd_mac_wave(void) {
         guest_mac_syscall_policy_known(NULL))
         fail("mac_syscall policy filter mismatch");
     if (!guest_memorystatus_is_set_cmd(2) || !guest_memorystatus_is_set_cmd(5) ||
-        !guest_memorystatus_is_set_cmd(6) || guest_memorystatus_is_set_cmd(1) ||
-        guest_memorystatus_is_set_cmd(99))
+        !guest_memorystatus_is_set_cmd(6) || !guest_memorystatus_is_set_cmd(9) ||
+        !guest_memorystatus_is_set_cmd(10) || !guest_memorystatus_is_set_cmd(11) ||
+        !guest_memorystatus_is_set_cmd(16) || guest_memorystatus_is_set_cmd(1) ||
+        guest_memorystatus_is_set_cmd(7) || guest_memorystatus_is_set_cmd(99))
         fail("memorystatus SET command filter mismatch");
     const struct sysctl_entry *vmm = sysctl_by_name("kern.hv_vmm_present", 19);
     const struct sysctl_entry *pmem = sysctl_by_name("kern.max_task_pmem", 18);
@@ -1824,6 +1826,27 @@ static void check_linear_region_and_vfs_log(void) {
     }
     if (vlog.count != MAX_VFS_LOG_PATHS || vlog.dropped != 3)
         fail("vfs_path_log cap/dropped tracking mismatch");
+
+    // 10. ARM64 FP-chain validator and guest ASCII crash-message preview.
+    if (!arm64_fp_next_valid(UINT64_C(0x208100c00), UINT64_C(0x208100d00)) ||
+        arm64_fp_next_valid(UINT64_C(0x208100c00), 0) ||
+        arm64_fp_next_valid(UINT64_C(0x208100c00), UINT64_C(0x208100c00)) ||
+        arm64_fp_next_valid(UINT64_C(0x208100c00), UINT64_C(0x208100b00)) ||
+        arm64_fp_next_valid(UINT64_C(0x208100c00), UINT64_C(0x208100d04)) ||
+        arm64_fp_next_valid(UINT64_C(0x208100c00), UINT64_C(0x20a100c00)))
+        fail("arm64_fp_next_valid validation mismatch");
+    char preview[65] = {0};
+    const uint8_t msg[] = "os_assumes_failed\nline=1\0junk";
+    const uint8_t raw_long[] = "_dispatch_bug_client";
+    const uint8_t short_nul[] = "ok\0";
+    const uint8_t bin_buf[] = {0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00};
+    if (!guest_ascii_preview(msg, sizeof(msg), preview, sizeof(preview)) ||
+        strcmp(preview, "os_assumes_failed line=1") != 0 ||
+        !guest_ascii_preview(raw_long, sizeof(raw_long) - 1, preview, sizeof(preview)) ||
+        strcmp(preview, "_dispatch_bug_client") != 0 ||
+        guest_ascii_preview(short_nul, sizeof(short_nul), preview, sizeof(preview)) ||
+        guest_ascii_preview(bin_buf, sizeof(bin_buf), preview, sizeof(preview)))
+        fail("guest_ascii_preview mismatch");
 
     puts("PASS: linear region CFG decoder and VFS path/bytes_read log");
 }
