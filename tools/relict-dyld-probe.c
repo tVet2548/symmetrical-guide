@@ -3030,11 +3030,11 @@ static struct darwin_call decode_darwin_call(uint64_t x16, const uint64_t regs[8
 }
 
 #define MAX_EXCL_EXITS 8
-#define MAX_EXCL_INSNS 16
-#define MAX_EXCL_SPAN 64
-#define MAX_EXCL_BACK 16
+#define MAX_EXCL_INSNS 32
+#define MAX_EXCL_SPAN 128
+#define MAX_EXCL_BACK 32
 #define MAX_EXCL_ARM_INSNS 24
-#define MAX_EXCL_CFG_INSNS 32
+#define MAX_EXCL_CFG_INSNS 64
 
 struct excl_plan {
     uintptr_t exits[MAX_EXCL_EXITS];
@@ -3314,53 +3314,86 @@ static bool a64_is_clrex(uint32_t op) {
 static bool a64_cfg_idx(uintptr_t win_base, size_t win_count, uintptr_t pc, unsigned *idx) {
     if ((pc & 3) || pc < win_base) return false;
     size_t i = (pc - win_base) / 4;
-    if (i >= win_count || i >= 64) return false;
+    if (i >= win_count || i >= MAX_EXCL_SPAN) return false;
     *idx = (unsigned)i;
     return true;
 }
 
-// Look ahead strictly along straight-line pure-ALU/barrier instructions inside
-// the window to check whether target leads directly to STXR, CLREX, or an
-// already-visited node of the same atomic region.
+// Bounded CFG reachability check over pure-ALU, safe barrier, and direct-branch
+// instructions inside the fetch window. Returns true if target can reach STXR,
+// CLREX, or (when allow_visited) an already-vetted node of the same atomic loop.
 static bool a64_scan_to_excl_op(const uint32_t *win, size_t win_count,
                                 uintptr_t win_base, uintptr_t target,
-                                uint64_t visited, bool allow_visited) {
-    for (unsigned step = 0; step < 8; ++step) {
-        uintptr_t pc = target + (uintptr_t)step * 4;
+                                const uint8_t *visited, bool allow_visited) {
+    uint8_t seen[MAX_EXCL_SPAN] = {0};
+    uintptr_t stack[MAX_EXCL_CFG_INSNS];
+    unsigned sp = 0, explored = 0;
+    unsigned start_idx = 0;
+    if (!a64_cfg_idx(win_base, win_count, target, &start_idx)) return false;
+    stack[sp++] = target;
+    seen[start_idx] = 1;
+    while (sp && explored < MAX_EXCL_CFG_INSNS) {
+        uintptr_t pc = stack[--sp];
         unsigned idx = 0;
-        if (!a64_cfg_idx(win_base, win_count, pc, &idx)) return false;
-        if (allow_visited && (visited & (UINT64_C(1) << idx))) return true;
+        if (!a64_cfg_idx(win_base, win_count, pc, &idx)) continue;
+        ++explored;
+        if (allow_visited && visited[idx]) return true;
         uint32_t op = win[idx];
         if (a64_is_stxr(op) || a64_is_clrex(op)) return true;
-        if (a64_is_ldxr(op)) return false;
+        if (a64_is_ldxr(op)) continue;
         uintptr_t bt = 0;
         bool bcond = false;
         if (a64_decode_branch(op, pc, &bt, &bcond)) {
             unsigned bidx = 0;
-            return allow_visited && a64_cfg_idx(win_base, win_count, bt, &bidx) &&
-                   (visited & (UINT64_C(1) << bidx));
+            if (a64_cfg_idx(win_base, win_count, bt, &bidx)) {
+                if (allow_visited && visited[bidx]) return true;
+                if (!seen[bidx] && sp < MAX_EXCL_CFG_INSNS) {
+                    seen[bidx] = 1;
+                    stack[sp++] = bt;
+                }
+            }
+            if (bcond) {
+                uintptr_t next_pc = pc + 4;
+                unsigned nidx = 0;
+                if (a64_cfg_idx(win_base, win_count, next_pc, &nidx) &&
+                    !seen[nidx] && sp < MAX_EXCL_CFG_INSNS) {
+                    seen[nidx] = 1;
+                    stack[sp++] = next_pc;
+                }
+            }
+            continue;
         }
         if ((op & UINT32_C(0x1c000000)) == UINT32_C(0x14000000)) {
-            if (a64_safe_excl_sys(op)) continue;
-            return false;
+            if (!a64_safe_excl_sys(op)) continue;
+        } else if ((op & UINT32_C(0x0a000000)) == UINT32_C(0x08000000)) {
+            // Do not follow non-exclusive loads/stores during speculative lookahead.
+            continue;
         }
-        // Reject non-exclusive loads/stores during speculative lookahead.
-        if ((op & UINT32_C(0x0a000000)) == UINT32_C(0x08000000)) return false;
+        uintptr_t next_pc = pc + 4;
+        unsigned nidx = 0;
+        if (a64_cfg_idx(win_base, win_count, next_pc, &nidx) &&
+            !seen[nidx] && sp < MAX_EXCL_CFG_INSNS) {
+            seen[nidx] = 1;
+            stack[sp++] = next_pc;
+        }
     }
     return false;
 }
 
 // Determine whether a secondary LDXR reached after STXR is the retry head of
-// the same rotated loop (e.g. cache+0x7f3124 branching back to STXR at
-// cache+0x7f311c and CLREX at cache+0x7f3110) rather than an unrelated atomic.
+// the same rotated/split loop (e.g. cache+0x7f3124 branching back to STXR at
+// cache+0x7f311c, or cache+0x7ed66c falling through into visited cache+0x7ed670)
+// rather than an unrelated atomic.
 static bool a64_is_retry_ldxr(const uint32_t *win, size_t win_count,
                               uintptr_t win_base, uintptr_t ldxr_pc,
-                              uint64_t visited) {
+                              const uint8_t *visited) {
     bool hits_visited_stxr = false;
-    for (unsigned step = 1; step < 12; ++step) {
+    for (unsigned step = 1; step < 16; ++step) {
         uintptr_t pc = ldxr_pc + (uintptr_t)step * 4;
         unsigned idx = 0;
         if (!a64_cfg_idx(win_base, win_count, pc, &idx)) return false;
+        if (visited[idx] && a64_scan_to_excl_op(win, win_count, win_base, pc, visited, false))
+            return true;
         uint32_t op = win[idx];
         if (a64_is_ldxr(op) || a64_is_stxr(op)) return false;
         if (a64_is_clrex(op)) return hits_visited_stxr;
@@ -3369,7 +3402,7 @@ static bool a64_is_retry_ldxr(const uint32_t *win, size_t win_count,
         if (a64_decode_branch(op, pc, &bt, &bcond)) {
             unsigned bidx = 0;
             bool bt_in_win = a64_cfg_idx(win_base, win_count, bt, &bidx);
-            bool bt_visited = bt_in_win && (visited & (UINT64_C(1) << bidx));
+            bool bt_visited = bt_in_win && visited[bidx];
             if (bt_visited && a64_scan_to_excl_op(win, win_count, win_base, bt, visited, false)) {
                 hits_visited_stxr = true;
                 if (!bcond) return true;
@@ -3390,24 +3423,24 @@ static bool a64_is_retry_ldxr(const uint32_t *win, size_t win_count,
     return false;
 }
 
-// Bounded CFG exit-frontier decoder for rotated/split A64 LDXR..STXR loops
-// (such as cache+0x7f30fc / cache+0x7f3124 where a CLREX exit stub sits
-// between the initial LDXR and shared STXR, and the retry LDXR branches
-// backward to STXR and CLREX).
+// Bounded CFG exit-frontier decoder for rotated/split/multi-branch A64 LDXR..STXR
+// loops (such as cache+0x7f30fc, cache+0x7f2094, cache+0x813464, and cache+0x7ed660).
 static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
                                           uintptr_t win_base, uintptr_t entry_pc,
                                           const struct image *image,
                                           unsigned max_exits, struct excl_plan *out) {
-    if (!win || !win_count || win_count > 64 || !image || !out || !max_exits) return false;
+    if (!win || !win_count || win_count > MAX_EXCL_SPAN || !image || !out || !max_exits)
+        return false;
     if (max_exits > MAX_EXCL_EXITS) max_exits = MAX_EXCL_EXITS;
     unsigned entry_idx = 0;
     if (!a64_cfg_idx(win_base, win_count, entry_pc, &entry_idx)) return false;
     if (!a64_is_ldxr(win[entry_idx])) return false;
 
-    uint64_t visited = UINT64_C(1) << entry_idx;
-    uint64_t after_clrex = 0;
-    uint64_t stxr_mask = 0;
-    uintptr_t work[64];
+    uint8_t visited[MAX_EXCL_SPAN] = {0};
+    uint8_t after_clrex[MAX_EXCL_SPAN] = {0};
+    uint8_t stxr_mask[MAX_EXCL_SPAN] = {0};
+    visited[entry_idx] = 1;
+    uintptr_t work[MAX_EXCL_SPAN];
     unsigned head = 0, tail = 0, visited_count = 1, internal_branches = 0;
     uintptr_t raw_exits[MAX_EXCL_EXITS * 4];
     unsigned n_raw = 0;
@@ -3419,7 +3452,7 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
         unsigned cur_idx = 0;
         if (!a64_cfg_idx(win_base, win_count, cur_pc, &cur_idx)) return false;
         uint32_t op = win[cur_idx];
-        bool post_clrex = (after_clrex & (UINT64_C(1) << cur_idx)) != 0;
+        bool post_clrex = after_clrex[cur_idx] != 0;
 
         if (post_clrex) {
             uintptr_t bt = 0;
@@ -3447,10 +3480,10 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
                 raw_exits[n_raw++] = next_pc;
                 continue;
             }
-            if (!(visited & (UINT64_C(1) << nidx))) {
+            if (!visited[nidx]) {
                 if (visited_count >= MAX_EXCL_CFG_INSNS) return false;
-                visited |= UINT64_C(1) << nidx;
-                after_clrex |= UINT64_C(1) << nidx;
+                visited[nidx] = 1;
+                after_clrex[nidx] = 1;
                 ++visited_count;
                 work[tail++] = next_pc;
             }
@@ -3459,7 +3492,7 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
 
         if (a64_is_stxr(op)) {
             saw_stxr = true;
-            stxr_mask |= UINT64_C(1) << cur_idx;
+            stxr_mask[cur_idx] = 1;
         } else if (a64_is_clrex(op)) {
             uintptr_t next_pc = cur_pc + 4;
             unsigned nidx = 0;
@@ -3468,10 +3501,10 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
                 raw_exits[n_raw++] = next_pc;
                 continue;
             }
-            after_clrex |= UINT64_C(1) << nidx;
-            if (!(visited & (UINT64_C(1) << nidx))) {
+            after_clrex[nidx] = 1;
+            if (!visited[nidx]) {
                 if (visited_count >= MAX_EXCL_CFG_INSNS) return false;
-                visited |= UINT64_C(1) << nidx;
+                visited[nidx] = 1;
                 ++visited_count;
                 work[tail++] = next_pc;
             }
@@ -3486,7 +3519,7 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
                 // Call, return, indirect branch, SVC, BRK, or unsafe system op.
                 if (n_raw >= MAX_EXCL_EXITS * 4) return false;
                 raw_exits[n_raw++] = cur_pc;
-                visited &= ~(UINT64_C(1) << cur_idx);
+                visited[cur_idx] = 0;
                 --visited_count;
                 continue;
             }
@@ -3497,16 +3530,19 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
         if (a64_decode_branch(op, cur_pc, &bt, &bcond)) {
             unsigned bidx = 0;
             bool bt_in_win = a64_cfg_idx(win_base, win_count, bt, &bidx);
-            bool bt_visited = bt_in_win && (visited & (UINT64_C(1) << bidx));
-            bool bt_internal = bt_visited ||
+            bool bt_visited = bt_in_win && visited[bidx];
+            bool bt_retry_ldxr = bt_in_win && !bt_visited && saw_stxr &&
+                                 a64_is_ldxr(win[bidx]) &&
+                                 a64_is_retry_ldxr(win, win_count, win_base, bt, visited);
+            bool bt_internal = bt_visited || bt_retry_ldxr ||
                                (bt_in_win && a64_scan_to_excl_op(win, win_count, win_base,
                                                                  bt, visited, true));
             if (bt_internal) {
                 ++internal_branches;
-                if (bt_visited) has_retry = true;
-                else if (visited_count >= MAX_EXCL_CFG_INSNS) return false;
-                else {
-                    visited |= UINT64_C(1) << bidx;
+                if (bt <= cur_pc) has_retry = true;
+                if (!bt_visited) {
+                    if (visited_count >= MAX_EXCL_CFG_INSNS) return false;
+                    visited[bidx] = 1;
                     ++visited_count;
                     work[tail++] = bt;
                 }
@@ -3519,7 +3555,7 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
             // Conditional branch fallthrough.
             uintptr_t next_pc = cur_pc + 4;
             unsigned nidx = 0;
-            bool prev_stxr = cur_idx > 0 && (stxr_mask & (UINT64_C(1) << (cur_idx - 1)));
+            bool prev_stxr = cur_idx > 0 && stxr_mask[cur_idx - 1];
             bool next_in_win = a64_cfg_idx(win_base, win_count, next_pc, &nidx);
             if (prev_stxr && bt_internal) {
                 // Retry branch immediately after STXR: fallthrough is success exit.
@@ -3532,10 +3568,7 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
                 raw_exits[n_raw++] = next_pc;
                 continue;
             }
-            if (visited & (UINT64_C(1) << nidx)) {
-                has_retry = true;
-                continue;
-            }
+            if (visited[nidx]) continue;
             if (a64_is_ldxr(win[nidx])) {
                 if (!saw_stxr || !a64_is_retry_ldxr(win, win_count, win_base, next_pc, visited)) {
                     if (n_raw >= MAX_EXCL_EXITS * 4) return false;
@@ -3550,7 +3583,7 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
                 continue;
             }
             if (visited_count >= MAX_EXCL_CFG_INSNS) return false;
-            visited |= UINT64_C(1) << nidx;
+            visited[nidx] = 1;
             ++visited_count;
             work[tail++] = next_pc;
             continue;
@@ -3564,7 +3597,7 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
             raw_exits[n_raw++] = next_pc;
             continue;
         }
-        if (visited & (UINT64_C(1) << nidx)) continue;
+        if (visited[nidx]) continue;
         if (a64_is_ldxr(win[nidx])) {
             if (!saw_stxr || !a64_is_retry_ldxr(win, win_count, win_base, next_pc, visited)) {
                 if (n_raw >= MAX_EXCL_EXITS * 4) return false;
@@ -3574,7 +3607,7 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
             ++internal_branches;
         }
         if (visited_count >= MAX_EXCL_CFG_INSNS) return false;
-        visited |= UINT64_C(1) << nidx;
+        visited[nidx] = 1;
         ++visited_count;
         work[tail++] = next_pc;
     }
@@ -3587,8 +3620,7 @@ static bool decode_cfg_exclusive_sequence(const uint32_t *win, size_t win_count,
     for (unsigned i = 0; i < n_raw; ++i) {
         uintptr_t t = raw_exits[i];
         unsigned tidx = 0;
-        if (a64_cfg_idx(win_base, win_count, t, &tidx) &&
-            (visited & (UINT64_C(1) << tidx)))
+        if (a64_cfg_idx(win_base, win_count, t, &tidx) && visited[tidx])
             continue;
         if (!exec_contains(*image, t, 4)) return false;
         if (!a64_add_exit_cap(&plan, entry_pc, t, max_exits)) return false;
@@ -4328,7 +4360,7 @@ static void reserve_guest_vm_arena(struct guest_vm_arena *vm) {
 }
 
 static unsigned g_hw_bp_slots = 0;
-static uintptr_t g_declined_ldxr[4] = {0};
+static uintptr_t g_declined_ldxr[8] = {0};
 static unsigned g_declined_ldxr_count = 0;
 
 static void log_declined_ldxr(const struct image *image, const char *region,
@@ -4337,11 +4369,11 @@ static void log_declined_ldxr(const struct image *image, const char *region,
     (void)image;
     for (unsigned i = 0; i < g_declined_ldxr_count; ++i)
         if (g_declined_ldxr[i] == pc) return;
-    if (g_declined_ldxr_count >= 4) return;
+    if (g_declined_ldxr_count >= 8) return;
     g_declined_ldxr[g_declined_ldxr_count++] = pc;
     printf("Declined exclusive at %s+%#" PRIx64 " (hw_bp=%u avail=%zu):",
            region, (uint64_t)(pc - region_base), g_hw_bp_slots, avail);
-    for (size_t i = 0; i < avail && i < 16; ++i)
+    for (size_t i = 0; i < avail && i < 32; ++i)
         printf(" %08" PRIx32, insns[i]);
     putchar('\n');
 }
@@ -6181,6 +6213,11 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
     bool entered_cache = false, entered_main = false;
     uintptr_t last_sample_pc = 0;
     unsigned same_sample_count = 0;
+    uintptr_t stall_pc = 0;
+    uint64_t stall_sp = 0, stall_x0 = 0, stall_x1 = 0, stall_x2 = 0, stall_lr = 0;
+    unsigned stall_last_total = 0, same_pc_hits = 0, same_state_hits = 0;
+    const unsigned max_same_state_stall = 4096u;
+    const unsigned max_same_pc_stall = 65536u;
     const uint64_t budget = opts->max_steps ? opts->max_steps :
                             opts->allow_exec ? UINT64_C(67108864) :
                             opts->system_main ? UINT64_C(786432) :
@@ -6239,6 +6276,71 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
         const struct image *pc_image =
             in_dyld ? dyld :
             (exec_cache && pc_base == exec_cache->base) ? exec_cache : exec_main;
+        if (opts->allow_exec) {
+            if (counts.total != stall_last_total) {
+                stall_last_total = counts.total;
+                stall_pc = r.pc;
+                stall_sp = r.sp;
+                stall_x0 = r.regs[0];
+                stall_x1 = r.regs[1];
+                stall_x2 = r.regs[2];
+                stall_lr = r.regs[30];
+                same_pc_hits = 1;
+                same_state_hits = 1;
+            } else if (r.pc == stall_pc) {
+                ++same_pc_hits;
+                if (r.sp == stall_sp && r.regs[0] == stall_x0 &&
+                    r.regs[1] == stall_x1 && r.regs[2] == stall_x2 &&
+                    r.regs[30] == stall_lr) {
+                    ++same_state_hits;
+                } else {
+                    stall_sp = r.sp;
+                    stall_x0 = r.regs[0];
+                    stall_x1 = r.regs[1];
+                    stall_x2 = r.regs[2];
+                    stall_lr = r.regs[30];
+                    same_state_hits = 1;
+                }
+                if (same_state_hits >= max_same_state_stall ||
+                    same_pc_hits >= max_same_pc_stall) {
+                    printf("Tight-loop stall detected: step=%" PRIu64 " %s+%#" PRIx64
+                           " (pc=%#" PRIx64 ") same_state=%u same_pc=%u traps=%u\n",
+                           step, pc_region, (uint64_t)(r.pc - pc_base), (uint64_t)r.pc,
+                           same_state_hits, same_pc_hits, counts.total);
+                    printf("Stall regs: x0=%#" PRIx64 " x1=%#" PRIx64 " x2=%#" PRIx64
+                           " x3=%#" PRIx64 " x8=%#" PRIx64 " x9=%#" PRIx64
+                           " x12=%#" PRIx64 " x14=%#" PRIx64 " x15=%#" PRIx64
+                           " sp=%#" PRIx64 " lr=%#" PRIx64 "\n",
+                           (uint64_t)r.regs[0], (uint64_t)r.regs[1], (uint64_t)r.regs[2],
+                           (uint64_t)r.regs[3], (uint64_t)r.regs[8], (uint64_t)r.regs[9],
+                           (uint64_t)r.regs[12], (uint64_t)r.regs[14], (uint64_t)r.regs[15],
+                           (uint64_t)r.sp, (uint64_t)r.regs[30]);
+                    dump_stall_insns(stdout, pc_image, pc_region, pc_base, r.pc);
+                    uint8_t x0_mem[64] = {0};
+                    if (guest_copyin(child, opts, dyld, r.regs[0], x0_mem, sizeof(x0_mem))) {
+                        printf("Stall memory at [x0=%#" PRIx64 "]:", (uint64_t)r.regs[0]);
+                        for (size_t off = 0; off < sizeof(x0_mem); off += 8) {
+                            uint64_t w = 0;
+                            memcpy(&w, x0_mem + off, sizeof(w));
+                            printf(" %016" PRIx64, w);
+                        }
+                        putchar('\n');
+                    }
+                    print_trap_summary(&counts);
+                    fflush(stdout);
+                    return false;
+                }
+            } else {
+                stall_pc = r.pc;
+                stall_sp = r.sp;
+                stall_x0 = r.regs[0];
+                stall_x1 = r.regs[1];
+                stall_x2 = r.regs[2];
+                stall_lr = r.regs[30];
+                same_pc_hits = 1;
+                same_state_hits = 1;
+            }
+        }
         if (opts->diagnostic && step && step % 32768 == 0) {
             printf("Trace step=%" PRIu64 " %s+%#" PRIx64 " x0=%#" PRIx64 " x1=%#" PRIx64 "\n",
                    step, pc_region, (uint64_t)(r.pc - pc_base),

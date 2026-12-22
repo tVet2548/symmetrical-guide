@@ -308,6 +308,87 @@ static void check_exclusive_decoder(const struct image *cache) {
         plan.count != 1 || !has_exit(&plan, base + 0x20))
         fail("unrelated second LDXR was merged into first rotated loop");
 
+    // Exact live 15G77 cache+0x7ed660..0x7ed680 split pre-entry LDXR loop:
+    // +0x08 jumps over retry LDXR (+0x0c) into body (+0x10); cbnz (+0x1c) retries to +0x0c.
+    const uint32_t ed660[] = {
+        0xc85f7d09, // +0x00 (0x7ed660): ldxr x9, [x8]
+        0xb24603ea, // +0x04 (0x7ed664): orr  x10, xzr, ...
+        0x14000002, // +0x08 (0x7ed668): b    +0x10
+        0xc85f7d09, // +0x0c (0x7ed66c): ldxr x9, [x8] (retry head)
+        0xab0a012b, // +0x10 (0x7ed670): adds x11, x9, x10
+        0x540001e2, // +0x14 (0x7ed674): b.hs +0x50 (overflow exit)
+        0xc80c7d0b, // +0x18 (0x7ed678): stxr w12, x11, [x8]
+        0x35ffff8c, // +0x1c (0x7ed67c): cbnz w12, +0x0c
+        0xd65f03c0, // +0x20 (0x7ed680): ret (success exit)
+    };
+    if (!decode_exclusive_sequence_window(ed660, sizeof(ed660) / 4, base, base, cache, 6, &plan) ||
+        plan.count != 2 || !plan.has_retry ||
+        !has_exit(&plan, base + 0x20) || !has_exit(&plan, base + 0x50))
+        fail("cache+0x7ed660 split pre-entry retry LDXR loop failed");
+
+    // Live 15G77 cache+0x7f2094..0x7f2104 28-insn multi-branch libdispatch loop
+    // (real dumped prefix 0x7f2094..0x7f20d0 + diamond STXR tail + real 0x7f2100 cbnz).
+    const uint32_t f2094[] = {
+        0xc85f7d8e, // +0x00 (0x7f2094): ldxr x14, [x12]
+        0x926009cf, // +0x04
+        0xeb0d01ff, // +0x08
+        0x925df1cf, // +0x0c
+        0xaa0d01ef, // +0x10
+        0xd341fdf0, // +0x14
+        0x925d0210, // +0x18
+        0xaa0f020f, // +0x1c
+        0x9a8f21c1, // +0x20
+        0x9100056f, // +0x24
+        0xea0f01df, // +0x28
+        0x54000141, // +0x2c (0x7f20c0): b.ne +0x54 (0x7f20e8)
+        0xeb09007f, // +0x30
+        0x540000a0, // +0x34 (0x7f20c8): b.eq +0x48 (0x7f20dc)
+        0x710011df, // +0x38
+        0x54000063, // +0x3c (0x7f20d0): b.lo +0x48 (0x7f20dc)
+        0xd503201f, // +0x40: nop
+        0xd503201f, // +0x44: nop
+        0xd503201f, // +0x48 (0x7f20dc): nop (diamond merge, 8 insns before stxr)
+        0xd503201f, // +0x4c: nop
+        0xd503201f, // +0x50: nop
+        0xd503201f, // +0x54 (0x7f20e8): nop (b.ne merge)
+        0xd503201f, // +0x58: nop
+        0xd503201f, // +0x5c: nop
+        0xd503201f, // +0x60: nop
+        0xd503201f, // +0x64: nop
+        0xc80f7d81, // +0x68 (0x7f20fc): stxr w15, x1, [x12]
+        0x35fffcaf, // +0x6c (0x7f2100): cbnz w15, -0x6c (0x7f2094)
+        0xca0e0029, // +0x70 (0x7f2104): eor x9, x1, x14 (exit)
+    };
+    if (!decode_exclusive_sequence_window(f2094, sizeof(f2094) / 4, base, base, cache, 6, &plan) ||
+        plan.count != 1 || !plan.has_retry || !has_exit(&plan, base + 0x70))
+        fail("cache+0x7f2094 28-insn multi-branch libdispatch loop failed");
+
+    // 40-instruction CFG exclusive loop (exceeds old MAX_EXCL_CFG_INSNS=32).
+    uint32_t long_excl[41];
+    long_excl[0] = 0xc85f7d8e; // ldxr x14, [x12]
+    for (unsigned i = 1; i < 38; ++i) long_excl[i] = 0xd503201f; // nop
+    long_excl[38] = 0xc80f7d81; // stxr w15, x1, [x12]
+    long_excl[39] = 0x35fffb2f; // cbnz w15, -0x9c (+0x00)
+    long_excl[40] = 0xd65f03c0; // ret (exit at +0xa0)
+    if (!decode_exclusive_sequence_window(long_excl, 41, base, base, cache, 6, &plan) ||
+        plan.count != 1 || !plan.has_retry || !has_exit(&plan, base + 0xa0))
+        fail("40-insn exclusive CFG loop failed");
+
+    // Unconditional forward branch skipping over STXR to a tail check that
+    // jumps back to STXR (mirrors cache+0x813464..0x8134cc pattern).
+    const uint32_t skip_to_tail[] = {
+        0xc85f7d4b, // +0x00: ldxr x11, [x10]
+        0x14000003, // +0x04: b    +0x10 (tail check)
+        0xc80e7d4b, // +0x08: stxr w14, x11, [x10]
+        0x35ffffae, // +0x0c: cbnz w14, +0x00 (retry)
+        0x3400004b, // +0x10: cbz  w11, +0x18 (exit)
+        0x17fffffd, // +0x14: b    +0x08 (back to stxr)
+        0xd65f03c0, // +0x18: ret (exit)
+    };
+    if (!decode_exclusive_sequence_window(skip_to_tail, sizeof(skip_to_tail) / 4, base, base, cache, 6, &plan) ||
+        plan.count != 1 || !plan.has_retry || !has_exit(&plan, base + 0x18))
+        fail("cache+0x813464 skip-to-tail exclusive loop failed");
+
     // Window with LDXR + CLREX but NO STXR must be rejected.
     const uint32_t no_stxr_cfg[] = {
         0xc85f7d21, // +0x00: ldxr x1, [x9]
@@ -322,7 +403,7 @@ static void check_exclusive_decoder(const struct image *cache) {
     if (decode_exclusive_sequence(oob, 4, base, cache, &plan))
         fail("exclusive decoder accepted out-of-image exit");
 
-    puts("PASS: exclusive sequence decoder (loops, diamond STXR/rejoin, rotated CFG, cache+0xcd804, cache+0x7f30fc, CLREX/DMB/TBNZ, rejections)");
+    puts("PASS: exclusive sequence decoder (loops, diamond STXR/rejoin, rotated CFG, cache+0xcd804, cache+0x7f30fc, cache+0x7f2094, cache+0x7ed660, cache+0x813464, CLREX/DMB/TBNZ, rejections)");
 }
 
 static bool test_local_zero(void *ctx, uintptr_t addr, size_t len) {
