@@ -478,6 +478,7 @@ enum {
     CS_SIGNED = 0x20000000u,
     DARWIN_EPERM = 1,
     DARWIN_ENOENT = 2,
+    DARWIN_ESRCH = 3,
     DARWIN_EIO = 5,
     DARWIN_EBADF = 9,
     DARWIN_ENOMEM = 12,
@@ -564,7 +565,40 @@ enum {
     DARWIN_SIG_BLOCK = 1,
     DARWIN_SIG_UNBLOCK = 2,
     DARWIN_SIG_SETMASK = 3,
+    DARWIN_NSIG = 32,
+    DARWIN_SIGKILL = 9,
+    DARWIN_SIGSTOP = 17,
     DARWIN_SIGCANTMASK = (1u << 8) | (1u << 16), // SIGKILL (9), SIGSTOP (17)
+    DARWIN_RLIMIT_CPU = 0,
+    DARWIN_RLIMIT_FSIZE = 1,
+    DARWIN_RLIMIT_DATA = 2,
+    DARWIN_RLIMIT_STACK = 3,
+    DARWIN_RLIMIT_CORE = 4,
+    DARWIN_RLIMIT_AS = 5,
+    DARWIN_RLIMIT_MEMLOCK = 6,
+    DARWIN_RLIMIT_NPROC = 7,
+    DARWIN_RLIMIT_NOFILE = 8,
+    DARWIN_RLIM_NLIMITS = 9,
+    DARWIN_RUSAGE_SELF = 0,
+    DARWIN_RUSAGE_CHILDREN = -1,
+    DARWIN_RUSAGE_BYTES = 144,
+    DARWIN_STATFS64_BYTES = 2168,
+    DARWIN_MNT_RDONLY = 0x00000001u,
+    DARWIN_MNT_LOCAL = 0x00001000u,
+    DARWIN_MNT_ROOTFS = 0x00004000u,
+    DARWIN_PROC_INFO_CALL_PIDINFO = 2,
+    DARWIN_PROC_PIDTBSDINFO = 3,
+    DARWIN_PROC_PIDTASKINFO = 4,
+    DARWIN_PROC_PIDPATHINFO = 11,
+    DARWIN_PROC_PIDREGIONPATHINFO2 = 22,
+    DARWIN_PROC_BSDINFO_BYTES = 136,
+    DARWIN_PROC_TASKINFO_BYTES = 96,
+    DARWIN_PROC_FLAG_LP64 = 0x4u,
+    DARWIN_PROC_SRUN = 2u,
+    DARWIN_POLICY_TIMESHARE = 1,
+    DARWIN_NODEV = 0xffffffffu,
+    DARWIN_MAX_GROUPS = 16,
+    DARWIN_KAS_INFO_KERNEL_TEXT_SLIDE = 0,
     DARWIN_PTHREAD_SIZE_MAX = 1024u * 1024u,
     DARWIN_PTHREAD_REG_DATA_MAX = 256u,
     DARWIN_PTHREAD_OFFSET_MAX = 1024u * 1024u,
@@ -1001,6 +1035,187 @@ static int guest_sigprocmask_apply(uint32_t *cur_mask, int how, bool has_new,
     }
 }
 
+#define DARWIN_RLIM_INFINITY UINT64_C(0x7fffffffffffffff)
+
+struct darwin_rlimit {
+    uint64_t rlim_cur;
+    uint64_t rlim_max;
+};
+
+struct darwin_sigaction {
+    uint64_t handler;
+    uint64_t tramp;
+    uint32_t mask;
+    uint32_t flags;
+};
+
+struct guest_proc_state {
+    uint32_t umask;
+    uint32_t pgid;
+    uint32_t sid;
+    uint32_t ngroups;
+    uint32_t groups[DARWIN_MAX_GROUPS];
+    struct darwin_rlimit rlimits[DARWIN_RLIM_NLIMITS];
+    struct darwin_sigaction sigactions[DARWIN_NSIG];
+    bool workq_opened;
+    uint32_t audit_session_port;
+    uint64_t start_sec;
+    uint64_t start_usec;
+};
+
+static void proc_put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
+static void proc_put_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
+static uint32_t proc_get_u32(const uint8_t *p) {
+    uint32_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+static uint64_t proc_get_u64(const uint8_t *p) {
+    uint64_t v;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static void guest_proc_init(struct guest_proc_state *ps, unsigned pid,
+                            uint64_t start_sec, uint64_t start_usec) {
+    memset(ps, 0, sizeof(*ps));
+    ps->umask = 0022u;
+    ps->pgid = pid;
+    ps->sid = pid;
+    ps->ngroups = 1;
+    ps->groups[0] = 0; // wheel/root
+    ps->start_sec = start_sec;
+    ps->start_usec = start_usec;
+    for (unsigned i = 0; i < DARWIN_RLIM_NLIMITS; ++i) {
+        ps->rlimits[i].rlim_cur = DARWIN_RLIM_INFINITY;
+        ps->rlimits[i].rlim_max = DARWIN_RLIM_INFINITY;
+    }
+    ps->rlimits[DARWIN_RLIMIT_STACK].rlim_cur = UINT64_C(8) * 1024 * 1024;
+    ps->rlimits[DARWIN_RLIMIT_STACK].rlim_max = UINT64_C(64) * 1024 * 1024;
+    ps->rlimits[DARWIN_RLIMIT_NPROC].rlim_cur = 709;
+    ps->rlimits[DARWIN_RLIMIT_NPROC].rlim_max = 1000;
+    ps->rlimits[DARWIN_RLIMIT_NOFILE].rlim_cur = 10240;
+    ps->rlimits[DARWIN_RLIMIT_NOFILE].rlim_max = DARWIN_RLIM_INFINITY;
+}
+
+static int guest_sigaction_apply(struct guest_proc_state *ps, int signum,
+                                 bool has_new, const uint8_t nsa[24],
+                                 bool want_old, uint8_t osa[16]) {
+    if (!ps || signum <= 0 || signum >= DARWIN_NSIG) return DARWIN_EINVAL;
+    if (has_new && (signum == DARWIN_SIGKILL || signum == DARWIN_SIGSTOP))
+        return DARWIN_EINVAL;
+    if (want_old) {
+        memset(osa, 0, 16);
+        proc_put_u64(osa + 0, ps->sigactions[signum].handler);
+        proc_put_u32(osa + 8, ps->sigactions[signum].mask);
+        proc_put_u32(osa + 12, ps->sigactions[signum].flags);
+    }
+    if (has_new) {
+        ps->sigactions[signum].handler = proc_get_u64(nsa + 0);
+        ps->sigactions[signum].tramp = proc_get_u64(nsa + 8);
+        ps->sigactions[signum].mask = proc_get_u32(nsa + 16) & ~DARWIN_SIGCANTMASK;
+        ps->sigactions[signum].flags = proc_get_u32(nsa + 20);
+    }
+    return 0;
+}
+
+static int guest_rlimit_get(const struct guest_proc_state *ps, uint32_t which,
+                            struct darwin_rlimit *out) {
+    if (!ps || !out || which >= DARWIN_RLIM_NLIMITS) return DARWIN_EINVAL;
+    *out = ps->rlimits[which];
+    return 0;
+}
+
+static int guest_rlimit_set(struct guest_proc_state *ps, uint32_t which,
+                            const struct darwin_rlimit *in) {
+    if (!ps || !in || which >= DARWIN_RLIM_NLIMITS) return DARWIN_EINVAL;
+    uint64_t cur = in->rlim_cur > DARWIN_RLIM_INFINITY ? DARWIN_RLIM_INFINITY : in->rlim_cur;
+    uint64_t max = in->rlim_max > DARWIN_RLIM_INFINITY ? DARWIN_RLIM_INFINITY : in->rlim_max;
+    if (cur > max) return DARWIN_EINVAL;
+    ps->rlimits[which].rlim_cur = cur;
+    ps->rlimits[which].rlim_max = max;
+    return 0;
+}
+
+static bool guest_mac_syscall_policy_known(const char *policy) {
+    if (!policy) return false;
+    return !strcmp(policy, "Sandbox") || !strcmp(policy, "AMFI") ||
+           !strcmp(policy, "Quarantine") || !strcmp(policy, "MAC");
+}
+
+static bool guest_memorystatus_is_set_cmd(uint32_t cmd) {
+    // XNU bsd/sys/kern_memorystatus.h: SET_PRIORITY_PROPERTIES (2),
+    // SET_JETSAM_HIGH_WATER_MARK (5), SET_PROCESS_IS_MANAGED (6),
+    // SET_JETSAM_TASK_LIMIT (9), SET_PRIORITY_PROPERTIES_MULTIPLE (10),
+    // SET_PROCESS_IS_FREEZABLE (11), SET_PROCESS_IS_NONMANAGED (16).
+    return cmd == 2 || cmd == 5 || cmd == 6 || cmd == 9 ||
+           cmd == 10 || cmd == 11 || cmd == 16;
+}
+
+static void guest_vfs_pack_statfs64(uint8_t out[DARWIN_STATFS64_BYTES]) {
+    memset(out, 0, DARWIN_STATFS64_BYTES);
+    proc_put_u32(out + 0x000, 4096u); // f_bsize
+    proc_put_u32(out + 0x004, 4096u); // f_iosize
+    proc_put_u64(out + 0x008, UINT64_C(2097152)); // f_blocks (8 GiB / 4 KiB)
+    proc_put_u64(out + 0x010, 0); // f_bfree (read-only rootfs)
+    proc_put_u64(out + 0x018, 0); // f_bavail
+    proc_put_u64(out + 0x020, UINT64_C(262144)); // f_files
+    proc_put_u64(out + 0x028, 0); // f_ffree
+    proc_put_u32(out + 0x030, 1u); // f_fsid[0]
+    proc_put_u32(out + 0x034, 0x18u); // f_fsid[1]
+    proc_put_u32(out + 0x038, 0u); // f_owner (root)
+    proc_put_u32(out + 0x03c, 0x18u); // f_type (APFS)
+    proc_put_u32(out + 0x040, DARWIN_MNT_RDONLY | DARWIN_MNT_LOCAL | DARWIN_MNT_ROOTFS);
+    proc_put_u32(out + 0x044, 0u); // f_fssubtype
+    memcpy(out + 0x048, "apfs", 4);
+    memcpy(out + 0x058, "/", 1);
+    memcpy(out + 0x458, "/dev/disk0s1s1", 14);
+}
+
+static void guest_proc_pack_bsdinfo(const struct guest_proc_state *ps,
+                                    unsigned pid, unsigned ppid,
+                                    const char *exec_path, unsigned open_fds,
+                                    uint8_t out[DARWIN_PROC_BSDINFO_BYTES]) {
+    memset(out, 0, DARWIN_PROC_BSDINFO_BYTES);
+    const char *base = exec_path ? strrchr(exec_path, '/') : NULL;
+    const char *name = base ? base + 1 : (exec_path ? exec_path : "launchd");
+    size_t nlen = strlen(name);
+    proc_put_u32(out + 0x00, DARWIN_PROC_FLAG_LP64);
+    proc_put_u32(out + 0x04, DARWIN_PROC_SRUN);
+    proc_put_u32(out + 0x0c, pid);
+    proc_put_u32(out + 0x10, ppid);
+    if (nlen > 15) nlen = 15;
+    memcpy(out + 0x30, name, nlen);
+    size_t full_nlen = strlen(name);
+    if (full_nlen > 31) full_nlen = 31;
+    memcpy(out + 0x40, name, full_nlen);
+    proc_put_u32(out + 0x60, open_fds);
+    proc_put_u32(out + 0x64, ps ? ps->pgid : pid);
+    proc_put_u32(out + 0x6c, DARWIN_NODEV);
+    proc_put_u64(out + 0x78, ps ? ps->start_sec : 0);
+    proc_put_u64(out + 0x80, ps ? ps->start_usec : 0);
+}
+
+static void guest_proc_pack_taskinfo(uint64_t vsize, uint64_t rsize,
+                                     uint32_t msgs_sent, uint32_t total_traps,
+                                     uint8_t out[DARWIN_PROC_TASKINFO_BYTES]) {
+    memset(out, 0, DARWIN_PROC_TASKINFO_BYTES);
+    proc_put_u64(out + 0x00, vsize);
+    proc_put_u64(out + 0x08, rsize);
+    proc_put_u32(out + 0x30, DARWIN_POLICY_TIMESHARE);
+    proc_put_u32(out + 0x40, msgs_sent);
+    proc_put_u32(out + 0x44, msgs_sent);
+    proc_put_u32(out + 0x4c, total_traps);
+    proc_put_u32(out + 0x54, 1u); // pti_threadnum
+    proc_put_u32(out + 0x58, 1u); // pti_numrunning
+    proc_put_u32(out + 0x5c, 31u); // pti_priority
+}
+
+static const uint8_t g_darwin_host_uuid[16] = {
+    0x15, 0x67, 0x70, 0x00, 0x00, 0x00, 0x40, 0x00,
+    0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+};
+
 struct guest_pthread_state {
     bool registered;
     uint64_t threadstart;
@@ -1105,6 +1320,7 @@ enum guest_fd_kind {
     GFD_DEV_ZERO,
     GFD_DEV_RANDOM,
     GFD_DEV_CONSOLE,
+    GFD_KQUEUE,
 };
 
 struct guest_fd {
@@ -1474,6 +1690,32 @@ static int guest_vfs_open(struct guest_vfs *vfs, const char *path, int oflags, i
     memcpy(g->stat, st, STAT_BYTES);
     *out_fd = fd;
     return 0;
+}
+
+static int guest_vfs_alloc_kqueue(struct guest_vfs *vfs, int *out_fd) {
+    if (!vfs || !out_fd) return DARWIN_EINVAL;
+    int fd = guest_vfs_alloc_fd(vfs, DARWIN_VFS_FD_BASE);
+    if (fd < 0) return DARWIN_EMFILE;
+    struct guest_fd *g = &vfs->fds[fd - DARWIN_VFS_FD_BASE];
+    memset(g, 0, sizeof(*g));
+    g->in_use = true;
+    g->kind = GFD_KQUEUE;
+    g->fd_flags = DARWIN_FD_CLOEXEC;
+    g->open_flags = DARWIN_O_RDWR;
+    memcpy(g->path, "kqueue", 7);
+    vfs_put_u16(g->stat + 4, 0010600);
+    vfs_put_u16(g->stat + 6, 1);
+    vfs_put_u32(g->stat + 112, 4096u);
+    *out_fd = fd;
+    return 0;
+}
+
+static unsigned guest_vfs_open_count(const struct guest_vfs *vfs) {
+    unsigned n = 3; // stdin/stdout/stderr
+    if (!vfs) return n;
+    for (unsigned i = 0; i < DARWIN_VFS_FD_MAX; ++i)
+        if (vfs->fds[i].in_use) ++n;
+    return n;
 }
 
 static int guest_vfs_close(struct guest_vfs *vfs, int fd) {
@@ -2499,6 +2741,8 @@ static const struct sysctl_entry sysctl_entries[] = {
     {"kern.ngroups", 0, 0, SYSCTL_I32, NULL, 16},
     {"kern.saved_ids", 0, 0, SYSCTL_I32, NULL, 1},
     {"kern.posix1version", 0, 0, SYSCTL_I32, NULL, 200112},
+    {"kern.hv_vmm_present", 0, 0, SYSCTL_I32, NULL, 0},
+    {"kern.max_task_pmem", 0, 0, SYSCTL_I32, NULL, 0},
 };
 
 static const struct sysctl_entry *sysctl_by_name(const char *name, size_t len) {
@@ -3667,6 +3911,7 @@ struct trap_counts {
     unsigned getpid, getppid, getuid, geteuid, getgid, getegid, sigprocmask;
     unsigned issetugid, bsdthread_register, thread_selfid, csops, sysctl, sysctl_miss, getentropy;
     unsigned vfs_stat, vfs_open, vfs_read, vfs_close, vfs_fcntl, vfs_dir, vfs_attr, vfs_miss;
+    unsigned mac_syscall, sigaction, rlimit, statfs, kqueue, proc_info, misc_bsd;
     unsigned shared_region, reply_ports_issued, excl_runs, linear_blocks, total;
 };
 
@@ -3929,7 +4174,9 @@ static void print_trap_summary(const struct trap_counts *c) {
            "abs_time=%u cont_time=%u timebase=%u platform=%u/%u "
            "pid=%u/%u uid=%u/%u gid=%u/%u sigprocmask=%u issetugid=%u bsdthread_reg=%u thread_selfid=%u csops=%u "
            "sysctl=%u (miss=%u) getentropy=%u shared_region=%u "
-           "vfs=%u/%u/%u/%u/%u/%u/%u (miss=%u) excl=%u linear=%u\n",
+           "vfs=%u/%u/%u/%u/%u/%u/%u (miss=%u) "
+           "mac=%u sigact=%u rlim=%u statfs=%u kq=%u pinfo=%u misc=%u "
+           "excl=%u linear=%u\n",
            c->total, c->task_self, c->reply_port, c->host_self, c->thread_self,
            c->port_alloc, c->port_mod, c->port_dealloc, c->mach_msg, c->sem_signal,
            c->vm_map, c->vm_alloc, c->vm_dealloc, c->vm_protect, c->mmap_anon,
@@ -3941,6 +4188,8 @@ static void print_trap_summary(const struct trap_counts *c) {
            c->getentropy, c->shared_region,
            c->vfs_stat, c->vfs_open, c->vfs_read, c->vfs_close, c->vfs_fcntl,
            c->vfs_dir, c->vfs_attr, c->vfs_miss,
+           c->mac_syscall, c->sigaction, c->rlimit, c->statfs, c->kqueue,
+           c->proc_info, c->misc_bsd,
            c->excl_runs, c->linear_blocks);
 }
 
@@ -3978,6 +4227,7 @@ static void print_reg_diff(const char *label, const struct user_pt_regs *exp,
 static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
                                      const struct trace_options *opts,
                                      struct user_pt_regs *r, struct guest_thread *thread,
+                                     struct guest_proc_state *proc,
                                      uint32_t reply_port, uint32_t *host_port,
                                      uint32_t *calendar_clock_port, uint32_t *system_clock_port,
                                      struct guest_mig_state *mig_state,
@@ -4482,11 +4732,235 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         reply_bsd(child, r, 0, 0, 0);
         log_trap_action(counts->getegid, region, off, "getegid", "egid=0");
         return true;
+    case 46: {
+        int signum = (int)(int32_t)call.args[0];
+        uint64_t nsa_ptr = call.args[1], osa_ptr = call.args[2];
+        uint8_t nsa[24] = {0}, osa[16] = {0};
+        int err = 0;
+        if (nsa_ptr && !guest_copyin(child, opts, dyld, nsa_ptr, nsa, sizeof(nsa)))
+            err = DARWIN_EFAULT;
+        if (!err)
+            err = guest_sigaction_apply(proc, signum, nsa_ptr != 0, nsa, osa_ptr != 0, osa);
+        if (!err && osa_ptr && !guest_copyout(child, opts, dyld, osa_ptr, osa, sizeof(osa)))
+            err = DARWIN_EFAULT;
+        ++counts->sigaction;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "sig=%d has_new=%d err=%d",
+                 signum, nsa_ptr != 0, err);
+        log_trap_action(counts->sigaction, region, off, "sigaction", detail);
+        return true;
+    }
     case 47:
         ++counts->getgid;
         reply_bsd(child, r, 0, 0, 0);
         log_trap_action(counts->getgid, region, off, "getgid", "gid=0");
         return true;
+    case 60: {
+        uint32_t old_mask = proc->umask;
+        proc->umask = (uint32_t)call.args[0] & 0777u;
+        ++counts->misc_bsd;
+        reply_bsd(child, r, 0, old_mask, 0);
+        snprintf(detail, sizeof(detail), "old=%#o new=%#o", old_mask, proc->umask);
+        log_trap_action(counts->misc_bsd, region, off, "umask", detail);
+        return true;
+    }
+    case 79: {
+        uint32_t sz = (uint32_t)call.args[0];
+        uint64_t dst = call.args[1];
+        int err = 0;
+        if (sz) {
+            if (sz < proc->ngroups)
+                err = DARWIN_EINVAL;
+            else if (!guest_copyout(child, opts, dyld, dst, proc->groups,
+                                    proc->ngroups * sizeof(uint32_t)))
+                err = DARWIN_EFAULT;
+        }
+        ++counts->misc_bsd;
+        reply_bsd(child, r, err, err ? 0 : proc->ngroups, 0);
+        snprintf(detail, sizeof(detail), "size=%u ngroups=%u err=%d", sz, proc->ngroups, err);
+        log_trap_action(counts->misc_bsd, region, off, "getgroups", detail);
+        return true;
+    }
+    case 80: {
+        uint32_t sz = (uint32_t)call.args[0];
+        uint64_t src = call.args[1];
+        int err = 0;
+        if (sz > DARWIN_MAX_GROUPS) {
+            err = DARWIN_EINVAL;
+        } else if (sz) {
+            uint32_t tmp[DARWIN_MAX_GROUPS] = {0};
+            if (!guest_copyin(child, opts, dyld, src, tmp, sz * sizeof(uint32_t)))
+                err = DARWIN_EFAULT;
+            else {
+                memcpy(proc->groups, tmp, sz * sizeof(uint32_t));
+                proc->ngroups = sz;
+            }
+        } else {
+            proc->ngroups = 0;
+        }
+        ++counts->misc_bsd;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "size=%u err=%d", sz, err);
+        log_trap_action(counts->misc_bsd, region, off, "setgroups", detail);
+        return true;
+    }
+    case 82: {
+        uint32_t pid = (uint32_t)call.args[0];
+        uint32_t pgid = (uint32_t)call.args[1];
+        int err = 0;
+        if (pid != 0 && pid != fixture_pid)
+            err = DARWIN_ESRCH;
+        else
+            proc->pgid = pgid ? pgid : fixture_pid;
+        ++counts->misc_bsd;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "pid=%u pgid=%u err=%d", pid, proc->pgid, err);
+        log_trap_action(counts->misc_bsd, region, off, "setpgid", detail);
+        return true;
+    }
+    case 90: {
+        uint64_t lim = proc->rlimits[DARWIN_RLIMIT_NOFILE].rlim_cur;
+        if (lim > INT32_MAX) lim = INT32_MAX;
+        ++counts->rlimit;
+        reply_bsd(child, r, 0, lim, 0);
+        snprintf(detail, sizeof(detail), "dtablesize=%" PRIu64, lim);
+        log_trap_action(counts->rlimit, region, off, "getdtablesize", detail);
+        return true;
+    }
+    case 117: {
+        int32_t who = (int32_t)call.args[0];
+        uint64_t dst = call.args[1];
+        int err = 0;
+        if (who != DARWIN_RUSAGE_SELF && who != DARWIN_RUSAGE_CHILDREN) {
+            err = DARWIN_EINVAL;
+        } else {
+            uint8_t ru[DARWIN_RUSAGE_BYTES] = {0};
+            if (!guest_copyout(child, opts, dyld, dst, ru, sizeof(ru)))
+                err = DARWIN_EFAULT;
+        }
+        ++counts->misc_bsd;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "who=%d err=%d", who, err);
+        log_trap_action(counts->misc_bsd, region, off, "getrusage", detail);
+        return true;
+    }
+    case 142: {
+        uint64_t dst = call.args[0];
+        int err = guest_copyout(child, opts, dyld, dst, g_darwin_host_uuid,
+                                sizeof(g_darwin_host_uuid)) ? 0 : DARWIN_EFAULT;
+        ++counts->misc_bsd;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "err=%d", err);
+        log_trap_action(counts->misc_bsd, region, off, "gethostuuid", detail);
+        return true;
+    }
+    case 147:
+        proc->pgid = fixture_pid;
+        proc->sid = fixture_pid;
+        ++counts->misc_bsd;
+        reply_bsd(child, r, 0, proc->sid, 0);
+        snprintf(detail, sizeof(detail), "sid=%u", proc->sid);
+        log_trap_action(counts->misc_bsd, region, off, "setsid", detail);
+        return true;
+    case 194: {
+        uint32_t which = (uint32_t)call.args[0];
+        uint64_t dst = call.args[1];
+        struct darwin_rlimit lim = {0, 0};
+        int err = guest_rlimit_get(proc, which, &lim);
+        if (!err && !guest_copyout(child, opts, dyld, dst, &lim, sizeof(lim)))
+            err = DARWIN_EFAULT;
+        ++counts->rlimit;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "which=%u cur=%" PRIu64 " max=%" PRIu64 " err=%d",
+                 which, lim.rlim_cur, lim.rlim_max, err);
+        log_trap_action(counts->rlimit, region, off, "getrlimit", detail);
+        return true;
+    }
+    case 195: {
+        uint32_t which = (uint32_t)call.args[0];
+        uint64_t src = call.args[1];
+        struct darwin_rlimit lim = {0, 0};
+        int err = guest_copyin(child, opts, dyld, src, &lim, sizeof(lim))
+                      ? guest_rlimit_set(proc, which, &lim)
+                      : DARWIN_EFAULT;
+        ++counts->rlimit;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "which=%u cur=%" PRIu64 " max=%" PRIu64 " err=%d",
+                 which, lim.rlim_cur, lim.rlim_max, err);
+        log_trap_action(counts->rlimit, region, off, "setrlimit", detail);
+        return true;
+    }
+    case 310: {
+        uint32_t pid = (uint32_t)call.args[0];
+        int err = (pid == 0 || pid == fixture_pid) ? 0 : DARWIN_ESRCH;
+        ++counts->misc_bsd;
+        reply_bsd(child, r, err, err ? 0 : proc->sid, 0);
+        snprintf(detail, sizeof(detail), "pid=%u sid=%u err=%d", pid, proc->sid, err);
+        log_trap_action(counts->misc_bsd, region, off, "getsid", detail);
+        return true;
+    }
+    case 336: {
+        int32_t callnum = (int32_t)call.args[0];
+        uint32_t pid = (uint32_t)call.args[1];
+        int32_t flavor = (int32_t)call.args[2];
+        uint64_t buf_ptr = call.args[4];
+        uint32_t buf_size = (uint32_t)call.args[5];
+        if (callnum != DARWIN_PROC_INFO_CALL_PIDINFO) return false;
+        if (pid != 0 && pid != fixture_pid) {
+            ++counts->proc_info;
+            reply_bsd(child, r, DARWIN_ESRCH, 0, 0);
+            snprintf(detail, sizeof(detail), "pid=%u flavor=%d ESRCH", pid, flavor);
+            log_trap_action(counts->proc_info, region, off, "proc_info", detail);
+            return true;
+        }
+        const char *exec_path = (opts->target && opts->target->path)
+                                    ? opts->target->path : "/sbin/launchd";
+        int err = 0;
+        uint64_t rv = 0;
+        if (flavor == DARWIN_PROC_PIDTBSDINFO) {
+            if (buf_size < DARWIN_PROC_BSDINFO_BYTES) {
+                err = DARWIN_ENOMEM;
+            } else {
+                uint8_t info[DARWIN_PROC_BSDINFO_BYTES];
+                guest_proc_pack_bsdinfo(proc, fixture_pid, guest_effective_ppid(fixture_pid),
+                                        exec_path, guest_vfs_open_count(opts->vfs), info);
+                if (!guest_copyout(child, opts, dyld, buf_ptr, info, sizeof(info)))
+                    err = DARWIN_EFAULT;
+                else
+                    rv = sizeof(info);
+            }
+        } else if (flavor == DARWIN_PROC_PIDTASKINFO) {
+            if (buf_size < DARWIN_PROC_TASKINFO_BYTES) {
+                err = DARWIN_ENOMEM;
+            } else {
+                uint8_t info[DARWIN_PROC_TASKINFO_BYTES];
+                uint64_t vm_sz = opts->vm ? (uint64_t)(opts->vm->end - opts->vm->base) : 0;
+                guest_proc_pack_taskinfo(vm_sz, vm_sz, counts->mach_msg, counts->total, info);
+                if (!guest_copyout(child, opts, dyld, buf_ptr, info, sizeof(info)))
+                    err = DARWIN_EFAULT;
+                else
+                    rv = sizeof(info);
+            }
+        } else if (flavor == DARWIN_PROC_PIDPATHINFO) {
+            size_t plen = strlen(exec_path);
+            if (buf_size < plen + 1)
+                err = DARWIN_ENOMEM;
+            else if (!guest_copyout(child, opts, dyld, buf_ptr, exec_path, plen + 1))
+                err = DARWIN_EFAULT;
+            else
+                rv = (uint64_t)plen;
+        } else if (flavor == DARWIN_PROC_PIDREGIONPATHINFO2) {
+            err = DARWIN_EINVAL;
+        } else {
+            return false;
+        }
+        ++counts->proc_info;
+        reply_bsd(child, r, err, rv, 0);
+        snprintf(detail, sizeof(detail), "pid=%u flavor=%d rv=%" PRIu64 " err=%d",
+                 fixture_pid, flavor, rv, err);
+        log_trap_action(counts->proc_info, region, off, "proc_info", detail);
+        return true;
+    }
     case 58: {
         if (!opts->vfs) return false;
         uint64_t path_ptr = call.args[0], buf_ptr = call.args[1], bufsiz = call.args[2];
@@ -4642,6 +5116,156 @@ static bool dispatch_allow_exec_trap(pid_t child, const struct image *dyld,
         reply_bsd(child, r, err, err ? 0 : (uint64_t)out_bytes, 0);
         snprintf(detail, sizeof(detail), "fd=%d bytes=%zu err=%d", fd, out_bytes, err);
         log_trap_action(counts->vfs_dir, region, off, "getdirentries64", detail);
+        return true;
+    }
+    case 345: {
+        if (!opts->vfs) return false;
+        uint64_t path_ptr = call.args[0], dst = call.args[1];
+        char path[DARWIN_VFS_MAX_PATH + 1] = {0}, resolved[DARWIN_VFS_MAX_PATH + 1] = {0};
+        uint8_t st[STAT_BYTES] = {0};
+        int err = guest_copy_cstr(child, opts, dyld, path_ptr, path, sizeof(path));
+        if (!err) err = guest_vfs_resolve(opts->vfs, path, true, resolved, st);
+        if (!err) {
+            uint8_t sfs[DARWIN_STATFS64_BYTES];
+            guest_vfs_pack_statfs64(sfs);
+            if (!guest_copyout(child, opts, dyld, dst, sfs, sizeof(sfs)))
+                err = DARWIN_EFAULT;
+        }
+        if (err == DARWIN_ENOENT) ++counts->vfs_miss;
+        ++counts->statfs;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "\"%.160s\" err=%d",
+                 err == DARWIN_EFAULT ? "<efault>" : path, err);
+        log_trap_action(counts->statfs, region, off, "statfs64", detail);
+        return true;
+    }
+    case 346: {
+        if (!opts->vfs) return false;
+        int fd = (int)(int32_t)call.args[0];
+        uint64_t dst = call.args[1];
+        int err = ((fd >= 0 && fd <= 2) || guest_vfs_get_fd(opts->vfs, fd)) ? 0 : DARWIN_EBADF;
+        if (!err) {
+            uint8_t sfs[DARWIN_STATFS64_BYTES];
+            guest_vfs_pack_statfs64(sfs);
+            if (!guest_copyout(child, opts, dyld, dst, sfs, sizeof(sfs)))
+                err = DARWIN_EFAULT;
+        }
+        ++counts->statfs;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "fd=%d err=%d", fd, err);
+        log_trap_action(counts->statfs, region, off, "fstatfs64", detail);
+        return true;
+    }
+    case 347: {
+        uint64_t dst = call.args[0];
+        int32_t bufsize = (int32_t)call.args[1];
+        int err = 0;
+        uint64_t rv = 1;
+        if (dst) {
+            if (bufsize < 0) {
+                err = DARWIN_EINVAL;
+            } else if ((uint32_t)bufsize < DARWIN_STATFS64_BYTES) {
+                rv = 0;
+            } else {
+                uint8_t sfs[DARWIN_STATFS64_BYTES];
+                guest_vfs_pack_statfs64(sfs);
+                if (!guest_copyout(child, opts, dyld, dst, sfs, sizeof(sfs)))
+                    err = DARWIN_EFAULT;
+            }
+        }
+        ++counts->statfs;
+        reply_bsd(child, r, err, err ? 0 : rv, 0);
+        snprintf(detail, sizeof(detail), "bufsize=%d rv=%" PRIu64 " err=%d", bufsize, rv, err);
+        log_trap_action(counts->statfs, region, off, "getfsstat64", detail);
+        return true;
+    }
+    case 362:
+    case 443: {
+        if (!opts->vfs) return false;
+        int kq_fd = -1;
+        int err = guest_vfs_alloc_kqueue(opts->vfs, &kq_fd);
+        ++counts->kqueue;
+        reply_bsd(child, r, err, err ? 0 : (uint64_t)kq_fd, 0);
+        snprintf(detail, sizeof(detail), "%s fd=%d err=%d",
+                 call.num == 443 ? "guarded_kqueue_np" : "kqueue", kq_fd, err);
+        log_trap_action(counts->kqueue, region, off, "kqueue", detail);
+        return true;
+    }
+    case 367:
+        proc->workq_opened = true;
+        ++counts->misc_bsd;
+        reply_bsd(child, r, 0, 0, 0);
+        log_trap_action(counts->misc_bsd, region, off, "workq_open", "opened=1");
+        return true;
+    case 381: {
+        uint64_t policy_ptr = call.args[0];
+        int32_t op = (int32_t)call.args[1];
+        uint64_t arg_ptr = call.args[2];
+        char policy[64] = {0};
+        int err = guest_copy_cstr(child, opts, dyld, policy_ptr, policy, sizeof(policy));
+        uint8_t arg_peek[32] = {0};
+        bool peek_ok = !err && arg_ptr &&
+                       guest_copyin(child, opts, dyld, arg_ptr, arg_peek, sizeof(arg_peek));
+        if (!err && !guest_mac_syscall_policy_known(policy))
+            err = DARWIN_ENOSYS;
+        ++counts->mac_syscall;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "policy=\"%.40s\" call=%d arg=%#" PRIx64 " err=%d",
+                 err == DARWIN_EFAULT ? "<efault>" : policy, op, arg_ptr, err);
+        log_trap_action(counts->mac_syscall, region, off, "__mac_syscall", detail);
+        if (peek_ok && counts->mac_syscall <= 16) {
+            printf("  __mac_syscall arg[0..31]:");
+            for (unsigned i = 0; i < sizeof(arg_peek); ++i)
+                printf(" %02x", arg_peek[i]);
+            putchar('\n');
+        }
+        return true;
+    }
+    case 428:
+        if (!proc->audit_session_port)
+            proc->audit_session_port = allocate_port(ports);
+        ++counts->misc_bsd;
+        reply_bsd(child, r, 0, proc->audit_session_port, 0);
+        snprintf(detail, sizeof(detail), "port=%u", proc->audit_session_port);
+        log_trap_action(counts->misc_bsd, region, off, "audit_session_self", detail);
+        return true;
+    case 439: {
+        int32_t selector = (int32_t)call.args[0];
+        uint64_t val_ptr = call.args[1], sz_ptr = call.args[2];
+        int err = 0;
+        uint64_t sz = 0;
+        if (selector != DARWIN_KAS_INFO_KERNEL_TEXT_SLIDE) {
+            err = DARWIN_ENOTSUP;
+        } else if (!guest_copyin(child, opts, dyld, sz_ptr, &sz, sizeof(sz))) {
+            err = DARWIN_EFAULT;
+        } else if (sz < sizeof(uint64_t)) {
+            err = DARWIN_EINVAL;
+        } else {
+            uint64_t slide = 0, out_sz = sizeof(uint64_t);
+            if (!guest_copyout(child, opts, dyld, val_ptr, &slide, sizeof(slide)) ||
+                !guest_copyout(child, opts, dyld, sz_ptr, &out_sz, sizeof(out_sz)))
+                err = DARWIN_EFAULT;
+        }
+        ++counts->misc_bsd;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "sel=%d slide=0 err=%d", selector, err);
+        log_trap_action(counts->misc_bsd, region, off, "kas_info", detail);
+        return true;
+    }
+    case 440: {
+        uint32_t cmd = (uint32_t)call.args[0];
+        uint32_t pid = (uint32_t)call.args[1];
+        uint32_t flags = (uint32_t)call.args[2];
+        int err = 0;
+        if (!guest_memorystatus_is_set_cmd(cmd))
+            err = DARWIN_ENOTSUP;
+        else if (pid != 0 && pid != fixture_pid)
+            err = DARWIN_ESRCH;
+        ++counts->misc_bsd;
+        reply_bsd(child, r, err, 0, 0);
+        snprintf(detail, sizeof(detail), "cmd=%u pid=%u flags=%#x err=%d",
+                 cmd, pid, flags, err);
+        log_trap_action(counts->misc_bsd, region, off, "memorystatus_control", detail);
         return true;
     }
     case 48: {
@@ -4955,6 +5579,11 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
     unsigned stats = 0, writes = 0, clocks = 0, pid_queries = 0;
     uint32_t host_port = 0, calendar_clock_port = 0, system_clock_port = 0;
     struct guest_mig_state mig_state = {0};
+    struct guest_proc_state proc;
+    struct timespec start_ts = {0, 0};
+    clock_gettime(CLOCK_REALTIME, &start_ts);
+    guest_proc_init(&proc, fixture_pid, (uint64_t)start_ts.tv_sec,
+                    (uint64_t)(start_ts.tv_nsec / 1000));
     struct trap_counts counts = {0};
     enum { STATUS, CREDENTIALS, REGION, NEXT } event = STATUS;
     const char *labels[] = {"Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth", "Eleventh", "Twelfth", "Thirteenth"};
@@ -5346,7 +5975,7 @@ static bool trace_after_set_cthread(pid_t child, const struct image *dyld,
                     }
                 }
                 if (opts->allow_exec &&
-                    dispatch_allow_exec_trap(child, dyld, opts, &r, &thread, reply_port,
+                    dispatch_allow_exec_trap(child, dyld, opts, &r, &thread, &proc, reply_port,
                                              &host_port, &calendar_clock_port, &system_clock_port,
                                              &mig_state, ports, &counts, fixture_pid)) {
                     ++counts.total;

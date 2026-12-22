@@ -1322,6 +1322,118 @@ static void check_darwin_vfs(void) {
     puts("PASS: Darwin read-only VFS (PID 1/PPID 0, stat64/lstat64, symlinks, open/read/pread/lseek/fcntl/dir/attrlist, EROFS)");
 }
 
+static void check_launchd_bsd_mac_wave(void) {
+    struct guest_proc_state ps;
+    guest_proc_init(&ps, 1u, 1700000000ULL, 123456ULL);
+    if (ps.umask != 0022u || ps.pgid != 1u || ps.sid != 1u ||
+        ps.ngroups != 1u || ps.groups[0] != 0u)
+        fail("guest_proc_init defaults mismatch");
+
+    // rlimit defaults, validation, and update.
+    struct darwin_rlimit lim = {0, 0};
+    if (guest_rlimit_get(&ps, DARWIN_RLIMIT_NOFILE, &lim) != 0 ||
+        lim.rlim_cur != 10240u || lim.rlim_max != DARWIN_RLIM_INFINITY)
+        fail("RLIMIT_NOFILE default mismatch");
+    if (guest_rlimit_get(&ps, DARWIN_RLIM_NLIMITS, &lim) != DARWIN_EINVAL)
+        fail("getrlimit OOB should fail");
+    struct darwin_rlimit bad = {2000u, 1000u};
+    if (guest_rlimit_set(&ps, DARWIN_RLIMIT_NOFILE, &bad) != DARWIN_EINVAL)
+        fail("setrlimit cur > max should fail");
+    struct darwin_rlimit ok = {4096u, 8192u};
+    if (guest_rlimit_set(&ps, DARWIN_RLIMIT_NOFILE, &ok) != 0 ||
+        guest_rlimit_get(&ps, DARWIN_RLIMIT_NOFILE, &lim) != 0 ||
+        lim.rlim_cur != 4096u || lim.rlim_max != 8192u)
+        fail("setrlimit/getrlimit round-trip failed");
+    if (guest_rlimit_set(&ps, DARWIN_RLIM_NLIMITS, &ok) != DARWIN_EINVAL)
+        fail("setrlimit OOB should fail");
+
+    // sigaction SIGKILL/SIGSTOP/OOB rejection, mask stripping, and round-trip.
+    uint8_t nsa[24] = {0}, osa[16] = {0};
+    proc_put_u64(nsa + 0, 0x100001234ULL);
+    proc_put_u64(nsa + 8, 0x180900000ULL);
+    proc_put_u32(nsa + 16, 0xffffffffu);
+    proc_put_u32(nsa + 20, 0x40u);
+    if (guest_sigaction_apply(&ps, 0, true, nsa, false, osa) != DARWIN_EINVAL ||
+        guest_sigaction_apply(&ps, DARWIN_NSIG, true, nsa, false, osa) != DARWIN_EINVAL ||
+        guest_sigaction_apply(&ps, DARWIN_SIGKILL, true, nsa, false, osa) != DARWIN_EINVAL ||
+        guest_sigaction_apply(&ps, DARWIN_SIGSTOP, true, nsa, false, osa) != DARWIN_EINVAL)
+        fail("sigaction invalid signum or SIGKILL/SIGSTOP not rejected");
+    if (guest_sigaction_apply(&ps, 15, true, nsa, true, osa) != 0 ||
+        proc_get_u64(osa + 0) != 0)
+        fail("sigaction initial set failed");
+    if (guest_sigaction_apply(&ps, 15, false, NULL, true, osa) != 0 ||
+        proc_get_u64(osa + 0) != 0x100001234ULL ||
+        proc_get_u32(osa + 8) != ~(uint32_t)DARWIN_SIGCANTMASK ||
+        proc_get_u32(osa + 12) != 0x40u)
+        fail("sigaction readback or SIGCANTMASK strip failed");
+
+    // statfs64 exact 2168-byte Darwin ARM64 layout.
+    uint8_t sfs[DARWIN_STATFS64_BYTES];
+    guest_vfs_pack_statfs64(sfs);
+    if (sizeof(sfs) != 2168 ||
+        proc_get_u32(sfs + 0x000) != 4096u ||
+        proc_get_u32(sfs + 0x004) != 4096u ||
+        proc_get_u32(sfs + 0x040) != (DARWIN_MNT_RDONLY | DARWIN_MNT_LOCAL | DARWIN_MNT_ROOTFS) ||
+        strcmp((const char *)(sfs + 0x048), "apfs") != 0 ||
+        strcmp((const char *)(sfs + 0x058), "/") != 0 ||
+        strcmp((const char *)(sfs + 0x458), "/dev/disk0s1s1") != 0)
+        fail("statfs64 layout mismatch");
+
+    // proc_bsdinfo (136B) and proc_taskinfo (96B).
+    uint8_t bsd[DARWIN_PROC_BSDINFO_BYTES];
+    guest_proc_pack_bsdinfo(&ps, 1u, 0u, "/sbin/launchd", 4u, bsd);
+    if (sizeof(bsd) != 136 ||
+        proc_get_u32(bsd + 0x00) != DARWIN_PROC_FLAG_LP64 ||
+        proc_get_u32(bsd + 0x04) != DARWIN_PROC_SRUN ||
+        proc_get_u32(bsd + 0x0c) != 1u ||
+        proc_get_u32(bsd + 0x10) != 0u ||
+        strcmp((const char *)(bsd + 0x30), "launchd") != 0 ||
+        strcmp((const char *)(bsd + 0x40), "launchd") != 0 ||
+        proc_get_u32(bsd + 0x60) != 4u ||
+        proc_get_u32(bsd + 0x64) != 1u ||
+        proc_get_u32(bsd + 0x6c) != DARWIN_NODEV ||
+        proc_get_u64(bsd + 0x78) != 1700000000ULL)
+        fail("proc_bsdinfo layout mismatch");
+    uint8_t tinfo[DARWIN_PROC_TASKINFO_BYTES];
+    guest_proc_pack_taskinfo(64u * 1024u * 1024u, 64u * 1024u * 1024u, 5u, 49u, tinfo);
+    if (sizeof(tinfo) != 96 ||
+        proc_get_u64(tinfo + 0x00) != 64u * 1024u * 1024u ||
+        proc_get_u32(tinfo + 0x30) != DARWIN_POLICY_TIMESHARE ||
+        proc_get_u32(tinfo + 0x40) != 5u ||
+        proc_get_u32(tinfo + 0x4c) != 49u ||
+        proc_get_u32(tinfo + 0x54) != 1u)
+        fail("proc_taskinfo layout mismatch");
+
+    // kqueue fd lifecycle + open count.
+    struct guest_vfs vfs;
+    guest_vfs_init(&vfs, NULL, NULL);
+    int kq = -1;
+    if (guest_vfs_open_count(&vfs) != 3u ||
+        guest_vfs_alloc_kqueue(&vfs, &kq) != 0 || kq < DARWIN_VFS_FD_BASE ||
+        guest_vfs_open_count(&vfs) != 4u ||
+        guest_vfs_get_fd(&vfs, kq)->kind != GFD_KQUEUE ||
+        guest_vfs_close(&vfs, kq) != 0 ||
+        guest_vfs_open_count(&vfs) != 3u)
+        fail("kqueue fd lifecycle failed");
+
+    // __mac_syscall policies, memorystatus SET filter, and new sysctls.
+    if (!guest_mac_syscall_policy_known("Sandbox") ||
+        !guest_mac_syscall_policy_known("AMFI") ||
+        guest_mac_syscall_policy_known("UnknownPolicy") ||
+        guest_mac_syscall_policy_known(NULL))
+        fail("mac_syscall policy filter mismatch");
+    if (!guest_memorystatus_is_set_cmd(2) || !guest_memorystatus_is_set_cmd(5) ||
+        !guest_memorystatus_is_set_cmd(6) || guest_memorystatus_is_set_cmd(1) ||
+        guest_memorystatus_is_set_cmd(99))
+        fail("memorystatus SET command filter mismatch");
+    const struct sysctl_entry *vmm = sysctl_by_name("kern.hv_vmm_present", 19);
+    const struct sysctl_entry *pmem = sysctl_by_name("kern.max_task_pmem", 18);
+    if (!vmm || vmm->int_val != 0 || !pmem || pmem->int_val != 0)
+        fail("new sysctl entries mismatch");
+
+    puts("PASS: launchd BSD/MAC wave (__mac_syscall/sigaction/rlimit/statfs64/proc_info/kqueue/memorystatus)");
+}
+
 static int check_vfs_sock_client(int fd) {
     struct guest_vfs vfs;
     guest_vfs_init(&vfs, &g_vfs_sock_ops, &fd);
@@ -1428,6 +1540,7 @@ int main(int argc, char **argv) {
     check_pending_step_and_bsd_helpers();
     check_darwin_low_va(&dyld, &exec_launchd);
     check_darwin_vfs();
+    check_launchd_bsd_mac_wave();
     // Inspection mode must still strip PROT_EXEC even if allow_exec is passed.
     munmap((void *)exec_launchd.base, exec_launchd.high - exec_launchd.low);
     struct image inspected_exec = map_macho(argv[1], SYSTEM_MAIN, true, true);
