@@ -1056,7 +1056,7 @@ static void check_pending_step_and_bsd_helpers(void) {
         fail("bsdthread_register invalid arguments not rejected");
     if (guest_bsdthread_register_apply(&pst, 0x180b1bb0cULL, 0x180b1bb04ULL, 0x4000,
                                        reg_buf, 0x28, 0xa0, 0, &features) != 0 ||
-        !pst.registered || features != 0 ||
+        !pst.registered || features != DARWIN_PTHREAD_SUPPORTED_FEATURES ||
         pst.threadstart != 0x180b1bb0cULL || pst.wqthread != 0x180b1bb04ULL ||
         pst.pthread_size != 0x4000 || pst.dispatchqueue_offset != 0xa0 ||
         pst.tsd_offset != 0 || pst.reg_version != 0x28 ||
@@ -1847,6 +1847,28 @@ static void check_linear_region_and_vfs_log(void) {
         guest_ascii_preview(short_nul, sizeof(short_nul), preview, sizeof(preview)) ||
         guest_ascii_preview(bin_buf, sizeof(bin_buf), preview, sizeof(preview)))
         fail("guest_ascii_preview mismatch");
+
+    // 11. ADRP+ADD crash-string decoder (live 15G77 0x180b2729c..0x180b272a8 encodings).
+    const uint32_t crash_win[] = {
+        0x90194fe8u, // 0x180b27288: adrp x8, #0x1b3523000
+        0xb94ae500u, // 0x180b2728c: ldr  w0, [x8, #0xae4]  (must NOT emit)
+        0xf0000014u, // 0x180b27290 (test pc): adrp x20, +0x3000
+        0xd0188795u, // adrp x21, #0x1b1c19000 (gCRAnnotations)
+        0x91327e94u, // add x20, x20, #0xc9f
+        0x911422b5u, // add x21, x21, #0x508
+    };
+    uint64_t decoded_addrs[4] = {0};
+    unsigned decoded_regs[4] = {0};
+    size_t n_dec = a64_decode_adrp_add(crash_win, 6, UINT64_C(0x180b27288),
+                                       decoded_addrs, decoded_regs, 4);
+    if (n_dec != 2 || decoded_regs[0] != 20 || decoded_addrs[0] != UINT64_C(0x180b2ac9f) ||
+        decoded_regs[1] != 21 || decoded_addrs[1] != UINT64_C(0x1b1c19508))
+        fail("a64_decode_adrp_add mismatch on 15G77 crash window");
+    const uint32_t exact_pair[] = {0xf0000014u, 0x91327e94u};
+    n_dec = a64_decode_adrp_add(exact_pair, 2, UINT64_C(0x180b2729c),
+                                decoded_addrs, decoded_regs, 4);
+    if (n_dec != 1 || decoded_regs[0] != 20 || decoded_addrs[0] != UINT64_C(0x180b2ac9f))
+        fail("a64_decode_adrp_add exact 0x180b2729c pair mismatch");
 
     puts("PASS: linear region CFG decoder and VFS path/bytes_read log");
 }

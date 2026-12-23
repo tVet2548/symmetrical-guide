@@ -1277,11 +1277,26 @@ static uint64_t reg_get_u64(const uint8_t *p) {
     return v;
 }
 
+// XNU 4570.71.2 / darwin-libpthread bsdthread_register (syscall 366) feature bits.
+// libpthread stores rv in __pthread_supported_features only when rv > 0; leaving
+// it 0 makes _pthread_workqueue_supported() trap with brk #1.
+#define DARWIN_PTHREAD_FEATURE_DISPATCHFUNC    0x01u
+#define DARWIN_PTHREAD_FEATURE_FINEPRIO        0x02u
+#define DARWIN_PTHREAD_FEATURE_BSDTHREADCTL    0x04u
+#define DARWIN_PTHREAD_FEATURE_SETSELF         0x08u
+#define DARWIN_PTHREAD_FEATURE_QOS_MAINTENANCE 0x10u
+#define DARWIN_PTHREAD_FEATURE_QOS_DEFAULT     0x40000000u
+#define DARWIN_PTHREAD_SUPPORTED_FEATURES \
+    (DARWIN_PTHREAD_FEATURE_DISPATCHFUNC | DARWIN_PTHREAD_FEATURE_FINEPRIO | \
+     DARWIN_PTHREAD_FEATURE_BSDTHREADCTL | DARWIN_PTHREAD_FEATURE_SETSELF | \
+     DARWIN_PTHREAD_FEATURE_QOS_MAINTENANCE | DARWIN_PTHREAD_FEATURE_QOS_DEFAULT)
+
 // XNU 4570.71.2 bsdthread_register (syscall 366):
 //   (threadstart, wqthread, pthsize, data, data_size, dispatchqueue_offset, tsd_offset)
 // Enforces once-per-process registration, ARM64 instruction alignment, and bounded
-// offsets/data_size. Returns rv=0 without fabricating unverified PTHREAD_FEATURE_* bits
-// and leaves data->main_qos untouched (THREAD_QOS_UNSPECIFIED).
+// offsets/data_size. Returns the positive PTHREAD_FEATURE_* bitmask required by
+// libpthread's _pthread_bsdthread_init() so __pthread_supported_features is populated,
+// while leaving data->main_qos untouched (THREAD_QOS_UNSPECIFIED).
 static int guest_bsdthread_register_apply(struct guest_pthread_state *st,
                                           uint64_t threadstart, uint64_t wqthread,
                                           uint32_t pthsize, const uint8_t *reg_data,
@@ -1317,6 +1332,7 @@ static int guest_bsdthread_register_apply(struct guest_pthread_state *st,
         if (data_size >= 36) next.reg_mach_thread_self_offset = reg_get_u32(reg_data + 0x20);
     }
     *st = next;
+    if (out_features) *out_features = DARWIN_PTHREAD_SUPPORTED_FEATURES;
     return 0;
 }
 
@@ -3833,6 +3849,44 @@ static bool guest_ascii_preview(const uint8_t *buf, size_t len, char *out, size_
     return true;
 }
 
+// Decode ADRP Rd, #page + ADD (64-bit imm) Rd, Rd, #imm pairs in a short window
+// (for example, crash-annotation sequences before brk #1 setting gCRAnnotations.message).
+static size_t a64_decode_adrp_add(const uint32_t *insns, size_t count,
+                                  uint64_t start_pc, uint64_t *out_addrs,
+                                  unsigned *out_regs, size_t max_out) {
+    if (!insns || !count || !out_addrs || !out_regs || !max_out) return 0;
+    bool have_page[32] = {0};
+    uint64_t page[32] = {0};
+    size_t found = 0;
+    for (size_t i = 0; i < count && found < max_out; ++i) {
+        uint32_t op = insns[i];
+        uint64_t pc = start_pc + (uint64_t)i * 4u;
+        if ((op & 0x9f000000u) == 0x90000000u) {
+            unsigned rd = op & 0x1fu;
+            if (rd < 31u) {
+                uint64_t immlo = (uint64_t)((op >> 29) & 0x3u);
+                uint64_t immhi = (uint64_t)((op >> 5) & 0x7ffffu);
+                int64_t imm = (int64_t)((immhi << 2) | immlo);
+                if (imm & (INT64_C(1) << 20)) imm -= (INT64_C(1) << 21);
+                page[rd] = (pc & ~UINT64_C(0xfff)) + (uint64_t)(imm * 4096);
+                have_page[rd] = true;
+            }
+        } else if ((op & 0xff800000u) == 0x91000000u) {
+            unsigned rd = op & 0x1fu;
+            unsigned rn = (op >> 5) & 0x1fu;
+            if (rd == rn && rd < 31u && have_page[rd]) {
+                uint64_t imm12 = (uint64_t)((op >> 10) & 0xfffu);
+                uint64_t sh = (uint64_t)((op >> 22) & 0x1u);
+                out_addrs[found] = page[rd] + (imm12 << (sh ? 12u : 0u));
+                out_regs[found] = rd;
+                ++found;
+                have_page[rd] = false;
+            }
+        }
+    }
+    return found;
+}
+
 #ifdef RELICT_PROBE_TEST_HELPERS
 static bool decode_exclusive_sequence(const uint32_t *insns, size_t avail,
                                       uintptr_t base_pc, const struct image *image,
@@ -4686,17 +4740,27 @@ static void dump_guest_mem_peek(FILE *out, pid_t child,
                                 const struct trace_options *opts,
                                 const struct image *dyld,
                                 const char *label, uint64_t addr) {
-    uint8_t mem[64] = {0};
-    if (!addr || !guest_copyin(child, opts, dyld, addr, mem, sizeof(mem))) return;
+    if (!addr) return;
+    static const size_t try_sizes[] = {128, 64, 32, 16};
+    uint8_t mem[128] = {0};
+    size_t got = 0;
+    for (size_t i = 0; i < sizeof(try_sizes) / sizeof(try_sizes[0]); ++i) {
+        if (guest_copyin(child, opts, dyld, addr, mem, try_sizes[i])) {
+            got = try_sizes[i];
+            break;
+        }
+    }
+    if (!got) return;
+    size_t hex_len = got > 64 ? 64 : got;
     fprintf(out, "  [%s=%#" PRIx64 "]:", label, addr);
-    for (size_t off = 0; off < sizeof(mem); off += 8) {
+    for (size_t off = 0; off < hex_len; off += 8) {
         uint64_t w = 0;
         memcpy(&w, mem + off, sizeof(w));
         fprintf(out, " %016" PRIx64, w);
     }
     fputc('\n', out);
-    char preview[65] = {0};
-    if (guest_ascii_preview(mem, sizeof(mem), preview, sizeof(preview)))
+    char preview[129] = {0};
+    if (guest_ascii_preview(mem, got, preview, sizeof(preview)))
         fprintf(out, "  [%s ascii]: \"%s\"\n", label, preview);
 }
 
@@ -4809,6 +4873,28 @@ static void dump_signal_crash_context(FILE *out, pid_t child,
     dump_guest_mem_peek(out, child, opts, dyld, "x1", (uint64_t)r->regs[1]);
     dump_guest_mem_peek(out, child, opts, dyld, "x2", (uint64_t)r->regs[2]);
     dump_guest_mem_peek(out, child, opts, dyld, "sp", (uint64_t)r->sp);
+
+    if (pc_img && pc_region && r->pc >= 4) {
+        uint32_t win[16] = {0};
+        size_t wcount = 0;
+        uint64_t win_start_pc = 0;
+        for (int i = -12; i < 0; ++i) {
+            uint64_t delta = (uint64_t)(-i) * 4u;
+            if (r->pc < delta) continue;
+            uint64_t insn_pc = (uint64_t)r->pc - delta;
+            if (!exec_contains(*pc_img, (uintptr_t)insn_pc, 4)) continue;
+            if (!wcount) win_start_pc = insn_pc;
+            win[wcount++] = u32((const uint8_t *)(uintptr_t)insn_pc);
+        }
+        uint64_t addrs[8] = {0};
+        unsigned regs[8] = {0};
+        size_t n_pairs = a64_decode_adrp_add(win, wcount, win_start_pc, addrs, regs, 8);
+        for (size_t i = 0; i < n_pairs; ++i) {
+            char label[32];
+            snprintf(label, sizeof(label), "adrp+add x%u", regs[i]);
+            dump_guest_mem_peek(out, child, opts, dyld, label, addrs[i]);
+        }
+    }
 }
 
 // Linux arm64 defines user_pt_regs.regs as __u64 (unsigned long long), which

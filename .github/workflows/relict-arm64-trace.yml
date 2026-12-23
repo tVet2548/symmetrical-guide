@@ -136,6 +136,7 @@ jobs:
           ls -lh "$DMG_PATH"
 
       - name: Run verified sealed ARM64 launchd trace
+        id: trace
         env:
           MAX_STEPS: ${{ inputs.max_steps }}
         run: |
@@ -145,6 +146,152 @@ jobs:
             EXTRA_ARGS+=(--max-steps "$MAX_STEPS")
           fi
           python3 -B tools/relict-provenance.py "$DMG_PATH" "$PROBE_BIN" --trace --target launchd "${EXTRA_ARGS[@]}" 2>&1 | tee "$TRACE_LOG"
+
+      - name: Disassemble crash and caller addresses from trace log
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f "$TRACE_LOG" ] || [ ! -f "$DMG_PATH" ]; then
+            echo "Missing trace log or DMG; skipping disassembly."
+            exit 0
+          fi
+          if [ "${{ steps.trace.outcome }}" != "failure" ] && ! grep -qE 'stopped with signal|Tight-loop stall|instruction budget|FAIL:' "$TRACE_LOG"; then
+            echo "Trace did not hit a signal crash or stall; skipping disassembly."
+            exit 0
+          fi
+          python3 -B - <<'PY'
+          import os, re, shutil, struct, subprocess, sys, tempfile
+          from pathlib import Path
+
+          sys.path.insert(0, "tools")
+          from relict_system_volume import system_volume
+
+          dmg_path = Path(os.environ["DMG_PATH"])
+          digest = bytes.fromhex(os.environ["EXPECTED_DMG_SHA384"])
+          log_text = Path(os.environ["TRACE_LOG"]).read_text(errors="replace")
+          objdump = shutil.which("objdump")
+
+          cache_offsets = [0xb27288, 0x7ec604, 0x803b98]
+          launchd_offsets = [0x2bb2c]
+          string_cache_offsets = [0xb2ac9f]
+
+          for m in re.finditer(r'\bcache\+0x([0-9a-fA-F]+)\b', log_text):
+              off = int(m.group(1), 16)
+              if off not in cache_offsets and len(cache_offsets) < 16:
+                  cache_offsets.append(off)
+          for m in re.finditer(r'\bLaunchd\+0x([0-9a-fA-F]+)\b', log_text):
+              off = int(m.group(1), 16)
+              if off not in launchd_offsets and len(launchd_offsets) < 10:
+                  launchd_offsets.append(off)
+          for m in re.finditer(r'\[adrp\+add x\d+=(0x[0-9a-fA-F]+)\]', log_text):
+              va = int(m.group(1), 16)
+              if 0x180000000 <= va < 0x1c0000000:
+                  off = va - 0x180000000
+                  if off not in string_cache_offsets and len(string_cache_offsets) < 12:
+                      string_cache_offsets.append(off)
+
+          def parse_cache_mappings(data):
+              if len(data) < 40:
+                  return []
+              off, cnt = struct.unpack_from("<II", data, 16)
+              out = []
+              for i in range(cnt):
+                  pos = off + i * 32
+                  if pos + 32 > len(data):
+                      break
+                  addr, size, foff, maxp, initp = struct.unpack_from("<QQQII", data, pos)
+                  out.append((addr, size, foff))
+              return out
+
+          def parse_macho_segments(data):
+              if len(data) < 32 or struct.unpack_from("<I", data, 0)[0] != 0xfeedfacf:
+                  return []
+              ncmds = struct.unpack_from("<I", data, 16)[0]
+              pos = 32
+              out = []
+              for _ in range(ncmds):
+                  if pos + 8 > len(data):
+                      break
+                  cmd, cmdsize = struct.unpack_from("<II", data, pos)
+                  if cmdsize < 8 or pos + cmdsize > len(data):
+                      break
+                  if cmd == 0x19 and cmdsize >= 72:  # LC_SEGMENT_64
+                      vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", data, pos + 24)
+                      if filesize:
+                          out.append((vmaddr, filesize, fileoff))
+                  pos += cmdsize
+              return out
+
+          def va_to_foff(regions, va):
+              for start, size, foff in regions:
+                  if start <= va < start + size:
+                      return foff + (va - start)
+              return None
+
+          def dump_cstr(label, data, foff):
+              if foff is None or foff < 0 or foff >= len(data):
+                  print(f"{label}: unmapped")
+                  return
+              end = data.find(b"\x00", foff, min(len(data), foff + 200))
+              raw = data[foff:end if end != -1 else min(len(data), foff + 200)]
+              txt = "".join(chr(b) if 32 <= b <= 126 else f"\\x{b:02x}" for b in raw)
+              print(f'{label}: "{txt}"')
+
+          def dump_disasm(label, data, regions, va, before=12, after=16):
+              foff = va_to_foff(regions, va)
+              if foff is None or foff < 0:
+                  print(f"=== {label} ({va:#x}): unmapped ===")
+                  return
+              start_foff = max(0, (foff - before * 4) & ~3)
+              end_foff = min(len(data), foff + after * 4)
+              start_va = va - (foff - start_foff)
+              chunk = data[start_foff:end_foff]
+              print(f"=== {label} (va={va:#x}, file={foff:#x}) ===")
+              if not objdump or not chunk:
+                  for pos in range(0, len(chunk) & ~3, 4):
+                      op = struct.unpack_from("<I", chunk, pos)[0]
+                      cur_va = start_va + pos
+                      mark = "=>" if cur_va == va else "  "
+                      print(f"{mark} {cur_va:#x}: {op:08x}")
+                  return
+              with tempfile.NamedTemporaryFile(suffix=".bin", delete=True) as tf:
+                  tf.write(chunk)
+                  tf.flush()
+                  proc = subprocess.run(
+                      [objdump, "-D", "-b", "binary", "-m", "aarch64",
+                       f"--adjust-vma={start_va:#x}", tf.name],
+                      capture_output=True, text=True, check=False,
+                  )
+                  for line in proc.stdout.splitlines():
+                      if re.match(r"\s*[0-9a-f]+:\s", line):
+                          print(line)
+
+          with system_volume(dmg_path, digest, include_vfs=False) as (copy_file, _meta):
+              import io
+              c_buf = io.BytesIO()
+              copy_file("System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64", c_buf)
+              cache_data = c_buf.getvalue()
+              l_buf = io.BytesIO()
+              copy_file("sbin/launchd", l_buf)
+              launchd_data = l_buf.getvalue()
+
+          cache_regions = parse_cache_mappings(cache_data)
+          launchd_regions = parse_macho_segments(launchd_data)
+          print(f"Loaded cache ({len(cache_data)} bytes, {len(cache_regions)} regions) and launchd ({len(launchd_data)} bytes, {len(launchd_regions)} segments)")
+
+          print("--- Crash/string lookups ---")
+          for off in string_cache_offsets:
+              va = 0x180000000 + off
+              dump_cstr(f"cache+{off:#x} ({va:#x})", cache_data, va_to_foff(cache_regions, va))
+
+          print("--- Disassembly (dyld_shared_cache_arm64) ---")
+          for off in cache_offsets:
+              dump_disasm(f"cache+{off:#x}", cache_data, cache_regions, 0x180000000 + off)
+
+          print("--- Disassembly (sbin/launchd) ---")
+          for off in launchd_offsets:
+              dump_disasm(f"Launchd+{off:#x}", launchd_data, launchd_regions, 0x100000000 + off)
+          PY
 
       - name: Upload ARM64 trace log artifact
         if: always()
