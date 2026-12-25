@@ -6,6 +6,7 @@ on:
       - 'tools/**'
       - 'relict-shim/**'
       - 'core-sandbox/**'
+      - 'core-vm/**'
       - 'docs/**'
       - '.github/workflows/relict-*.yml'
   pull_request:
@@ -13,12 +14,13 @@ on:
       - 'tools/**'
       - 'relict-shim/**'
       - 'core-sandbox/**'
+      - 'core-vm/**'
       - 'docs/**'
       - '.github/workflows/relict-*.yml'
   workflow_dispatch:
     inputs:
       audit_stock:
-        description: Verify the original iOS 11.4.1 D10AP System image and report embedded signing evidence
+        description: Check stock 15G77 mappings and signing evidence without guest execution
         type: boolean
         default: false
 
@@ -62,6 +64,17 @@ jobs:
       - name: Execute native ARM64 syscall and Mach-O tests
         if: matrix.arch == 'aarch64'
         run: bash tools/test-relict-native-arm64.sh
+      - name: Test and capture a synthetic RAM framebuffer
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -pthread -Icore-vm/include \
+            core-vm/tests/frame_mailbox_test.cpp -o "$RUNNER_TEMP/frame-mailbox-test"
+          "$RUNNER_TEMP/frame-mailbox-test" "$RUNNER_TEMP/synthetic-frame.ppm"
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'aarch64'
+        with:
+          name: relict-arm64-synthetic-frame
+          path: ${{ runner.temp }}/synthetic-frame.ppm
+          if-no-files-found: error
 
   android-native:
     name: Cross build Android ARM64 native libraries (x86_64)
@@ -102,7 +115,7 @@ jobs:
           if-no-files-found: error
 
   stock-audit:
-    name: Read-only stock iOS 11.4.1 signature audit (ARM64)
+    name: Read-only stock iOS 11.4.1 loader and signature checks (ARM64)
     if: github.event_name == 'workflow_dispatch' && inputs.audit_stock
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
@@ -112,11 +125,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Confirm native ARM64 runner
+        run: test "$(uname -m)" = aarch64
       - name: Install read-only image and signature tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            curl dmg2img libfsapfs1t64 openssl python3 python3-cryptography unzip
+            build-essential curl dmg2img libfsapfs1t64 openssl python3 python3-cryptography unzip
       - name: Fetch the pinned stock restore image from Apple
         run: |
           curl --fail --silent --show-error --location --retry 3 \
@@ -127,6 +142,12 @@ jobs:
           rm "$RUNNER_TEMP/15G77.ipsw"
           curl --fail --silent --show-error --location --retry 3 \
             https://www.apple.com/appleca/AppleIncRootCertificate.cer -o "$RUNNER_TEMP/apple-root.cer"
+      - name: Build and run the stock loader with execution disabled
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -O2 tools/relict-dyld-probe.c \
+            -o "$RUNNER_TEMP/relict-stock-map"
+          python3 -B tools/relict-provenance.py "$RUNNER_TEMP/15G77-system.dmg" \
+            "$RUNNER_TEMP/relict-stock-map" 2>&1 | tee "$RUNNER_TEMP/relict-stock-map.log"
       - name: Verify the stock System image and report trust evidence
         run: |
           report="$RUNNER_TEMP/relict-stock-audit.log"
@@ -135,8 +156,8 @@ jobs:
             --signatures-only --apple-root "$RUNNER_TEMP/apple-root.cer" > "$report" 2>&1 || result=$?
           cat "$report"
           case "$result" in
-            0) echo 'Embedded signature audit passed. Guest execution was not attempted.' >> "$GITHUB_STEP_SUMMARY" ;;
-            2) echo 'Stock image integrity verified; embedded signing evidence is incomplete. Guest execution was not attempted.' >> "$GITHUB_STEP_SUMMARY" ;;
+            0) echo 'Embedded signatures verified. Process authorization, boot and guest frames were not tested.' >> "$GITHUB_STEP_SUMMARY" ;;
+            2) echo 'Stock image integrity verified. Boot blocked: embedded signing evidence is incomplete and no process authorization was established.' >> "$GITHUB_STEP_SUMMARY" ;;
             *) echo 'Stock image audit failed. See the audit log.' >> "$GITHUB_STEP_SUMMARY" ;;
           esac
           exit "$result"
@@ -144,5 +165,7 @@ jobs:
         if: always()
         with:
           name: relict-stock-signature-audit
-          path: ${{ runner.temp }}/relict-stock-audit.log
+          path: |
+            ${{ runner.temp }}/relict-stock-map.log
+            ${{ runner.temp }}/relict-stock-audit.log
           if-no-files-found: warn

@@ -1,16 +1,28 @@
 #include "frame_mailbox.h"
 
 #include <cassert>
+#include <fstream>
 #include <thread>
 #include <vector>
 
 using namespace iosvm;
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 2) return 2;
     constexpr size_t row = kGuestFbWidth * 4U;
     constexpr size_t stride = row + 72;
     constexpr size_t bytes = (kGuestFbHeight - 1U) * stride + row;
     std::vector<uint8_t> pixels(bytes, 0xee);
+    // Distinct quadrants make an upside-down or mis-swizzled capture obvious.
+    for (size_t y = 0; y < kGuestFbHeight; ++y) {
+        for (size_t x = 0; x < kGuestFbWidth; ++x) {
+            auto* bgra = pixels.data() + y * stride + x * 4;
+            bgra[0] = x < kGuestFbWidth / 2 ? 32 : 224;
+            bgra[1] = y < kGuestFbHeight / 2 ? 48 : 192;
+            bgra[2] = x < kGuestFbWidth / 2 ? 208 : 64;
+            bgra[3] = 255;
+        }
+    }
     pixels[0] = 1;
     pixels[1] = 2;
     pixels[2] = 3;
@@ -51,6 +63,20 @@ int main() {
     assert(rgba && rgba[0] == 3 && rgba[1] == 2 && rgba[2] == 1 && rgba[3] == 4);
     assert(rgba[row + 2] == 5);
     assert(rgba[row * kGuestFbHeight - 2] == 6 && rgba[row * kGuestFbHeight - 1] == 7);
+    if (argc == 2) {
+        std::ofstream capture(argv[1], std::ios::binary);
+        capture << "P6\n" << kGuestFbWidth << ' ' << kGuestFbHeight << "\n255\n";
+        std::vector<char> rgb(kGuestFbWidth * 3U);
+        for (size_t y = 0; y < kGuestFbHeight; ++y) {
+            for (size_t x = 0; x < kGuestFbWidth; ++x) {
+                const auto* pixel = rgba + y * row + x * 4U;
+                for (size_t c = 0; c < 3; ++c) rgb[x * 3U + c] = static_cast<char>(pixel[c]);
+            }
+            capture.write(rgb.data(), rgb.size());
+        }
+        capture.close();
+        if (!capture) return 1;
+    }
     assert(!box.submit(token, frame));
     assert(!box.takeLatest());
 
