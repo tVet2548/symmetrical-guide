@@ -116,7 +116,9 @@ jobs:
 
   stock-audit:
     name: Read-only stock iOS 11.4.1 loader and signature checks (ARM64)
-    if: github.event_name == 'workflow_dispatch' && inputs.audit_stock
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.audit_stock) ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[relict-stock-audit]'))
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
     env:

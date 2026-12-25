@@ -14,7 +14,13 @@ Both hosts exercise `FrameMailbox` with a padded BGRA buffer and check dimension
 
 ## Check the stock inputs on ARM64
 
-Dispatch **Relict Build & Test (x86_64 + ARM64)** with `audit_stock=true`. The job downloads the pinned Apple iPhone 7 archive, checks the digest and builds the loader from the selected Git revision. It maps the original dyld, cache and each launch target without execute permission. It then audits the embedded signatures. The artifact `relict-stock-signature-audit` contains the mapping and signature logs. Exit status 2 means the stock input passed integrity checks but embedded signing evidence is incomplete. The job does not launch any firmware.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3f38f084e88150f56ea50cf2f79764756939a874e78e181f4a81ca9407b24748 -->
+
+Dispatch **Relict Build & Test (x86_64 + ARM64)** with `audit_stock=true`. A push that matches the workflow paths also runs this check when the head commit message contains `[relict-stock-audit]`. The job downloads the pinned Apple iPhone 7 archive, checks the digest and builds the loader from the selected Git revision. It maps the original dyld, cache and each launch target without execute permission. It then audits the embedded signatures. The artifact `relict-stock-signature-audit` contains the mapping and signature logs. Exit status 2 means the stock input passed integrity checks but embedded signing evidence is incomplete. The job does not launch any firmware.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## iDroid reference and remaining boot gate
 
