@@ -32,6 +32,8 @@ int main(int argc, char** argv) {
     pixels.back() = 7;
 
     FrameMailbox box;
+    std::vector<uint8_t> snapshot(FrameMailbox::kPackedRgbaBytes, 0xab);
+    uint64_t capturedSequence = UINT64_MAX;
     ReadyBgraFrame frame{pixels.data(), bytes, stride, kGuestFbWidth, kGuestFbHeight, 0};
     assert(!box.submit(0, frame));
     auto token = box.begin();
@@ -56,20 +58,27 @@ int main(int argc, char** argv) {
     bad.strideBytes = SIZE_MAX;
     assert(!box.submit(token, bad));
     assert(!box.takeLatest());
+    assert(!box.captureLatest(token, snapshot.data(), snapshot.size(), capturedSequence));
 
     assert(box.submit(token, frame));
     pixels[0] = 0xff;
+    assert(!box.captureLatest(token, nullptr, snapshot.size(), capturedSequence));
+    assert(!box.captureLatest(token, snapshot.data(), snapshot.size() - 1, capturedSequence));
+    assert(snapshot[0] == 0xab && capturedSequence == UINT64_MAX);
+    assert(box.captureLatest(token, snapshot.data(), snapshot.size(), capturedSequence));
+    assert(capturedSequence == 0);
     const auto* rgba = box.takeLatest();
     assert(rgba && rgba[0] == 3 && rgba[1] == 2 && rgba[2] == 1 && rgba[3] == 4);
     assert(rgba[row + 2] == 5);
     assert(rgba[row * kGuestFbHeight - 2] == 6 && rgba[row * kGuestFbHeight - 1] == 7);
+    assert(std::memcmp(snapshot.data(), rgba, snapshot.size()) == 0);
     if (argc == 2) {
         std::ofstream capture(argv[1], std::ios::binary);
         capture << "P6\n" << kGuestFbWidth << ' ' << kGuestFbHeight << "\n255\n";
         std::vector<char> rgb(kGuestFbWidth * 3U);
         for (size_t y = 0; y < kGuestFbHeight; ++y) {
             for (size_t x = 0; x < kGuestFbWidth; ++x) {
-                const auto* pixel = rgba + y * row + x * 4U;
+                const auto* pixel = snapshot.data() + y * row + x * 4U;
                 for (size_t c = 0; c < 3; ++c) rgb[x * 3U + c] = static_cast<char>(pixel[c]);
             }
             capture.write(rgb.data(), rgb.size());
@@ -92,14 +101,24 @@ int main(int argc, char** argv) {
     });
     producer.join();
     assert(rgba[2] == 1);
+    assert(snapshot[2] == 1 && capturedSequence == 0);
     rgba = box.takeLatest();
     assert(rgba && rgba[2] == 8);
+    assert(!box.takeLatest());
+
+    std::thread reader([&] {
+        assert(box.captureLatest(token, snapshot.data(), snapshot.size(), capturedSequence));
+    });
+    reader.join();
+    assert(snapshot[2] == 8 && capturedSequence == 8);
     assert(!box.takeLatest());
 
     frame.sequence = 9;
     assert(box.submit(token, frame));
     box.stop();
     assert(!box.takeLatest());
+    assert(!box.captureLatest(token, snapshot.data(), snapshot.size(), capturedSequence));
+    assert(snapshot[2] == 8 && capturedSequence == 8);
     frame.sequence = 10;
     assert(!box.submit(token, frame));
     auto next = box.begin();
@@ -110,5 +129,8 @@ int main(int argc, char** argv) {
     assert(!box.takeLatest());
     assert(!box.submit(next, frame));
     assert(box.submit(replacement, frame));
+    assert(!box.captureLatest(next, snapshot.data(), snapshot.size(), capturedSequence));
+    assert(box.captureLatest(replacement, snapshot.data(), snapshot.size(), capturedSequence));
+    assert(capturedSequence == 0);
     assert(box.takeLatest());
 }

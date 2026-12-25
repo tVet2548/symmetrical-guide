@@ -4,15 +4,15 @@
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:b55739ce3d4ac4b1f6df529f0288363650f601e0cd3b1295ad77ae60409a0bce -->
+<!-- coderabbit-ai-generated-section:v1:2daf0349fbc6f5dcc8320446edf1e218fbd9f7943f3d13b588f5abba1b70b857 -->
 
 The **Relict Build & Test (x86_64 + ARM64)** workflow builds the native sources and runs the host suite on both Linux architectures. The x86_64 runner also builds ARM64 Android libraries against API 28. The ARM64 runner executes Relict's own Mach-O guest fixture and verifies child recovery. Neither job builds an APK.
 
-Both hosts exercise `FrameMailbox` with a padded BGRA buffer and check dimensions, row stride, frame ordering, and stream replacement. The ARM64 artifact `relict-arm64-synthetic-frame` contains a 750 × 1334 PPM capture of the test pattern read back from the RAM mailbox. This path needs neither EGL nor an Android display. The pattern demonstrates the capture path only.
+Both hosts exercise `FrameMailbox` with a padded BGRA buffer and check dimensions, row stride, frame ordering, and stream replacement. The ARM64 artifact `relict-arm64-synthetic-frame` contains a 750 × 1334 PPM capture of the test pattern read back from the RAM mailbox. This path needs neither EGL nor an Android display. The headless test uses the same snapshot operation as the GLES presenter. It copies the latest accepted frame to caller-owned storage and returns its sequence without consuming the pending frame. The capture token is scoped to one stream; a stop or restart invalidates it. The pattern demonstrates the capture path only.
 
 ## Check the stock inputs on ARM64
 
-Dispatch **Relict Build & Test (x86_64 + ARM64)** with `audit_stock=true`. A push that matches the workflow paths also runs this check when the head commit message contains `[relict-stock-audit]`. The job downloads the pinned Apple iPhone 7 archive, checks the digest and builds the loader from the selected Git revision. It maps the original dyld, cache and each launch target without execute permission. It then audits the embedded signatures. The artifact `relict-stock-signature-audit` contains the mapping and signature logs. Exit status 2 means the stock input passed integrity checks but embedded signing evidence is incomplete. The job does not launch any firmware.
+Dispatch **Relict Build & Test (x86_64 + ARM64)** with `audit_stock=true`. A push that matches the workflow paths also runs this check when the head commit message contains `[relict-stock-audit]`. The job downloads the pinned Apple iPhone 7 archive, checks the digest and builds the loader from the selected Git revision. It maps the original dyld, cache and each launch target without execute permission. It then audits the embedded signatures. The artifact `relict-stock-signature-audit` contains the mapping and signature logs. Exit status 2 means the stock input passed integrity checks but embedded signing evidence is incomplete. The job does not launch any firmware. The pinned D10AP manifest describes 33 components for each of Erase and Update. Its digest matches the stock System image, but the component descriptors do not establish process authorization.
 
 ## iDroid reference and remaining boot gate
 

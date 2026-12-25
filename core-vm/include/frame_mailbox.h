@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -21,10 +22,13 @@ struct ReadyBgraFrame {
     uint64_t sequence;
 };
 
-// One pending frame, one frame being presented. Only submit() may run off
-// the render thread. Producers must be joined before destroying the mailbox.
+// One pending frame, one frame being presented. submit() and captureLatest()
+// may run off the render thread. Join producers and capture readers before
+// destroying the mailbox.
 class FrameMailbox {
 public:
+    static constexpr size_t kPackedRgbaBytes = size_t{kGuestFbWidth} * kGuestFbHeight * 4U;
+
     // Give the returned token to the producer for this surface/stream only.
     // Zero is invalid. A replacement producer can restart its sequence at 0.
     uint64_t begin() {
@@ -54,7 +58,7 @@ public:
             return false;
         }
         if (!back_) {
-            back_.reset(new (std::nothrow) uint8_t[row * kGuestFbHeight]);
+            back_.reset(new (std::nothrow) uint8_t[kPackedRgbaBytes]);
             if (!back_) return false;
         }
         for (size_t y = 0; y < kGuestFbHeight; ++y) {
@@ -80,6 +84,18 @@ public:
         front_.swap(back_);
         pending_ = false;
         return front_.get();
+    }
+
+    // Copy the latest accepted frame (pending or taken) into caller-owned
+    // storage without advancing presentation. The sequence and pixels belong
+    // to the same frame. Leave both outputs untouched on failure.
+    bool captureLatest(uint64_t generation, uint8_t* rgba, size_t byteCount, uint64_t& sequence) {
+        if (!rgba || byteCount < kPackedRgbaBytes) return false;
+        std::lock_guard<std::mutex> guard(mutex_);
+        if (!active_ || generation != generation_ || !seen_) return false;
+        std::memcpy(rgba, (pending_ ? back_ : front_).get(), kPackedRgbaBytes);
+        sequence = last_;
+        return true;
     }
 
 private:

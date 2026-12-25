@@ -96,6 +96,10 @@ public:
     bool submitBgra(uint64_t token, const ReadyBgraFrame& frame) {
         return frames_.submit(token, frame);
     }
+    // Copies the stream's latest accepted frame without touching EGL.
+    bool captureLatestBgra(uint64_t token, uint8_t* rgba, size_t byteCount, uint64_t& sequence) {
+        return frames_.captureLatest(token, rgba, byteCount, sequence);
+    }
     bool presentLatestBgra(int32_t surfaceWidth, int32_t surfaceHeight,
                            int32_t bottomReservedPx, const FramePresentedCallback& onPresented);
 
