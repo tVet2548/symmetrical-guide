@@ -133,13 +133,21 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential curl dmg2img libfsapfs1t64 openssl python3 python3-cryptography unzip
-      - name: Fetch the pinned stock restore image from Apple
+            aria2 build-essential curl dmg2img libfsapfs1t64 openssl python3 python3-cryptography unzip
+      - name: Download and verify the pinned stock IPSW with aria2c
         run: |
-          curl --fail --silent --show-error --location --retry 3 \
-            "$IPSW_URL" -o "$RUNNER_TEMP/15G77.ipsw"
+          started=$SECONDS
+          aria2c --no-conf=true --check-certificate=true --max-tries=4 --retry-wait=3 \
+            --max-connection-per-server=8 --split=8 --min-split-size=32M \
+            --file-allocation=none --allow-overwrite=false --auto-file-renaming=false \
+            --summary-interval=0 --show-console-readout=false \
+            --dir="$RUNNER_TEMP" --out=15G77.ipsw "$IPSW_URL"
           printf '%s  %s\n' 898bf7b3a96abe2631a5ea1832fc279286761e031c432f992081e3d5b7bae116 \
             "$RUNNER_TEMP/15G77.ipsw" | sha256sum --check
+          printf 'aria2c download and IPSW SHA-256 check: %s s\n' "$((SECONDS - started))" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Extract the verified System image and fetch the Apple certificate
+        run: |
           unzip -p "$RUNNER_TEMP/15G77.ipsw" 048-19711-075.dmg > "$RUNNER_TEMP/15G77-system.dmg"
           rm "$RUNNER_TEMP/15G77.ipsw"
           curl --fail --silent --show-error --location --retry 3 \
